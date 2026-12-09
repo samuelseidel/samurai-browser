@@ -1,0 +1,19 @@
+Samurai Browser (samurai-browser)
+Copyright (c) 2026 Samuel Seidel
+
+This software is dual-licensed:
+
+1. GNU Affero General Public License v3.0 (AGPL-3.0-only)
+   See the LICENSE file for the full license text. All redistributions,
+   modifications, and network-accessible deployments must preserve this
+   copyright and attribution notice and comply with AGPL-3.0.
+
+2. Commercial License
+   Commercial use without AGPL-3.0 source-disclosure obligations requires a
+   separate commercial license from Samuel Seidel. Contact via GitHub:
+   https://github.com/samuelseidel/samurai-browser
+
+Third-party components:
+- vendor/h2: Forked from hyperium/h2 (MIT License, see vendor/h2/LICENSE).
+- BoringSSL (linked via the `boring` / `boring-sys` crates): OpenSSL / ISC /
+  MIT licenses.

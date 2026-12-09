@@ -1,0 +1,172 @@
+# Samurai Browser
+
+**A razor-thin headless browser written from scratch in Rust.**
+
+No GUI. Stock Playwright and Puppeteer control over the Chrome DevTools Protocol (CDP). Built for low memory footprint, high throughput, and consistent browser personas — from TCP SYN and TLS ClientHello to HTTP/2 frames, JavaScript engine, and device surfaces.
+
+[![CI](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+
+> **Status:** **M1 (Network: BoringSSL TLS/H2)** and **M1b (TCP/IP stack shaping)** are complete and verified. **M2 (Arena DOM + embedded V8)** is next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+---
+
+## Why Samurai?
+
+Running Chromium/Playwright for high-volume crawling, testing, or security validation burns hundreds of megabytes per tab and gigabytes of disk. Even lighter headless browsers still carry heavy runtime overhead on pages that don't need full rendering — and often fail strict TLS or HTTP/2 fingerprinting checks.
+
+Samurai is designed from the wire up in Rust:
+
+- **Profile-driven TLS & HTTP/2 (`lb-net`)**: BoringSSL ClientHello (GREASE, per-connection extension permutation, ALPS, Brotli cert compression, ML-KEM/ML-DSA) + a minimally forked `h2` (`vendor/h2`) controlling `SETTINGS` order, `WINDOW_UPDATE`, `HEADERS` priority, and pseudo-header order (`m,a,s,p` for Chrome, `m,p,a,s` for Firefox).
+- **TCP/IP stack shaping (`samurai tcp-shim`)**: Optional Linux NFQUEUE shim + socket tuning that shapes TCP SYN options, TTL, window, MSS, scale, IP ID, and SYN retransmit schedules for Windows, macOS, and Linux personas (fail-closed — never leaks the host stack).
+- **One JS engine family per binary**: Compile-time `chrome` (V8, default) or `firefox` (SpiderMonkey, M4b) builds so engine-level quirks match the claimed persona without linking both engines.
+- **Zero disk writes by default**: Cookies, HTTP cache, and storage stay in memory unless explicitly configured.
+- **No global fingerprint state**: Every layer reads an immutable `Arc<Persona>` owned by the browsing context.
+
+---
+
+## Early Benchmark (M1 Network Stack vs Lightpanda 1.0.7)
+
+Measured live on macOS arm64 comparing Samurai's M1 release binary (**`3.7 MB`** stripped) against **Lightpanda `1.0.7`** (**`87.6 MB`** Zig + V8 binary):
+
+| Portal Endpoint | `samurai` (`3.7 MB`) | `Lightpanda 1.0.7` (`87.6 MB`) | Result |
+|---|---|---|---|
+| **`bezrealitky.cz` SSR** (`__NEXT_DATA__`) | **502 ms · 6.6 MB RSS** (`387 KB`) | 1,383 ms · 101.1 MB RSS (`402 KB`) | **2.8× faster, 15× less RAM** |
+| **`reality.idnes.cz` HTML** | **6.3 MB RSS** (`171 KB`, full page) | 24.3 MB RSS (`15 B` — **blocked**) | **BoringSSL TLS/H2 passed** |
+| **`wohnnet.at` HTML** | **745 ms · 6.6 MB RSS** (`152 KB`) | 1,004 ms · 47.6 MB RSS (`152 KB`) | **35% faster, 7× less RAM** |
+| **`immowelt.de` HTML** | **1,300 ms · 8.4 MB RSS** (`1.12 MB`) | 2,612 ms · 176.3 MB RSS (`1.23 MB`) | **2× faster, 21× less RAM** |
+| **`onthemarket.com` HTML** | **209 ms · 7.0 MB RSS** (`594 KB`) | 566 ms · 91.2 MB RSS (`598 KB`) | **2.7× faster, 13× less RAM** |
+| **`flatfox.ch` JSON API** | **738 ms · 6.2 MB RSS** (`16.7 KB`) | 1,051 ms · 25.8 MB RSS (`16.8 KB`) | **30% faster, 4× less RAM** |
+| **`flatfox.ch` React SPA** *(JS-rendered)* | 246 ms · 6.3 MB RSS (`12.7 KB` shell) | **1,082 ms · 134.7 MB RSS** (**`892 KB` full JS DOM**) | **Lightpanda wins today** *(Samurai M2 V8 is next)* |
+
+*Honest note:* M1 covers the network, TLS/H2, and TCP stack layers without JavaScript execution yet. Client-side React SPAs require M2 (embedded V8 + arena DOM). Full local reproducible benchmarks arrive in `bench/` (M6).
+
+---
+
+## Performance Budgets
+
+| Metric | Target |
+|---|---|
+| Crawl benchmark (wall time, peak RSS, CPU time) | <= Lightpanda on the same machine |
+| Idle process RSS | < 15 MB |
+| Binary size (per family, stripped) | < 40 MB (dominated by embedded JS engine) |
+| Disk writes during a session | None by default |
+| Isolate / realm creation | < 5 ms (V8 startup snapshot) |
+
+---
+
+## Quick Start
+
+Requires the stable Rust toolchain (`rust-version = 1.88`, edition 2024) and a C/C++ toolchain + `cmake` (for BoringSSL).
+
+```bash
+# Build Chrome family (default)
+cargo build --release
+./target/release/samurai --version        # samurai 0.0.1 (chrome)
+
+# Fetch a page and dump HTML or extracted text
+./target/release/samurai fetch https://example.com --dump text
+./target/release/samurai fetch https://example.com --dump html -v
+
+# Build Firefox family
+cargo build --release --no-default-features --features firefox
+./target/release/samurai --version        # samurai 0.0.1 (firefox)
+```
+
+> Both family builds output `./target/release/samurai`. Pass `--target-dir` to keep both side by side. Never pass `--all-features`, because enabling both JS engines in one binary is rejected at compile time.
+
+### Testing & Verification
+
+All automated tests run strictly against in-process loopback (`127.0.0.1`) servers:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Verify Chrome JA3 / JA4 / Akamai H2 wire fingerprints against profiles/tls/
+cargo test -p lb-net --test fingerprint -- --nocapture
+
+# Verify TCP profiles against public traffic distributions (no root required)
+cargo test -p lb-net --test public_reference -- --nocapture
+
+# Firefox family checks
+cargo test -p samurai -p lb-js --no-default-features --features firefox
+cargo clippy -p samurai -p lb-js --no-default-features --features firefox -- -D warnings
+```
+
+On Linux with `CAP_NET_ADMIN` + `CAP_NET_RAW`, you can also run the loopback TCP SYN / IP ID / retransmit verification suite:
+
+```bash
+sudo cargo test -p lb-net --test tcp_fingerprint -- --nocapture --test-threads=1
+```
+
+---
+
+## Roadmap
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **M0 Foundations** | Architecture, ADRs, workspace skeleton, CI, deterministic SFC32 PRNG | Done |
+| **M1 Network** | BoringSSL TLS ClientHello profiles, hyper h1 + forked `h2`, cookies, decompression, `samurai fetch` | Done (Chrome) |
+| **M1b TCP Stack** | Windows / macOS / Linux SYN profiles, socket tuning, `samurai tcp-shim` (NFQUEUE: SYN, IP ID, retransmits) | Done (loopback) |
+| **M2 DOM + V8** | Arena DOM, `html5ever` sink, selectors, WebIDL bindings, embedded V8 + startup snapshot, event loop, `fetch`/XHR | Next |
+| **M3 Layout + CDP** | Lazy CSS cascade, `taffy` layout, AX tree, CDP WebSocket server (`connectOverCDP`) | Planned |
+| **M4 Fingerprints** | Persona v2 + consistency rules, `navigator`/UA-CH, canvas (`tiny-skia`), WebGL, audio, fonts, Intl | Planned |
+| **M4b Firefox Family** | SpiderMonkey (`mozjs`), Gecko IDL set, Firefox TLS/H2/header parity | Planned |
+| **M5 Behavior + SDK** | Human-like input (`lb-behavior`), Python Playwright SDK (`sdk/python`) | Planned |
+| **M6 Performance** | Reproducible `bench/` harness vs Lightpanda & Chromium, memory tuning | Planned |
+
+---
+
+## Workspace Layout
+
+```text
+bin/samurai/        CLI binary (`fetch`, `tcp-shim`, `serve` planned in M3)
+crates/
+  lb-persona/       Persona model, BrowserFamily, OsFamily, deterministic SFC32 PRNG
+  lb-net/           BoringSSL TLS, hyper h1, forked h2, cookies, decompression, TCP shaping
+  lb-fptest/        Test-only ClientHello/JA3/JA4/H2/SYN capture server (never shipped)
+  lb-js/            JsEngine trait boundary (V8 for chrome, SpiderMonkey for firefox)
+  lb-dom/           Arena DOM, html5ever tree sink, CSS selectors (M2)
+  lb-webapi/        Web APIs: fetch, XHR, timers, storage, device surfaces (M2+)
+  lb-webidl-gen/    WebIDL -> Rust codegen (M2)
+  lb-page/          Event loop, navigation, frames, workers (M2/M3)
+  lb-css/           Lazy CSS cascade (M3)
+  lb-layout/        On-demand taffy layout & font metrics (M3)
+  lb-paint/         CPU canvas rasterization (M4)
+  lb-cdp/           CDP WebSocket server (M3)
+  lb-behavior/      Human input dynamics (M5)
+vendor/h2/          Minimally patched hyperium/h2 for H2 fingerprint control
+profiles/           TLS/H2 (`profiles/tls/`) and TCP (`profiles/tcp/`) JSON profiles
+docs/               Architecture, roadmap, TCP analysis, and ADRs
+```
+
+---
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system layers, stack choices, fingerprint surfaces, and memory strategy
+- [docs/ROADMAP.md](docs/ROADMAP.md) — milestones M0–M6, current status, and engineering risks
+- [docs/adr/](docs/adr/) — Architecture Decision Records (`0001`–`0009`)
+- [docs/tcp-handshake/](docs/tcp-handshake/) — TCP SYN, IP ID, and retransmission shaping analysis
+- [tests/README.md](tests/README.md) — fingerprint testing and profile capture workflows
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contributor guidelines and CI checklist
+- [SECURITY.md](SECURITY.md) — responsible vulnerability disclosure
+
+---
+
+## Intended Use
+
+Samurai Browser is intended for authorized testing, bot-detection engineering, security research, and compliant web automation. Always respect target systems' terms of service, rate limits, and applicable laws. Automated tests in this repository target local loopback servers only.
+
+---
+
+## License & Attribution
+
+Copyright (c) 2026 **Samuel Seidel**.
+
+Samurai Browser is dual-licensed:
+
+1. **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE). You may use, study, modify, and redistribute this software for open-source and non-commercial projects under AGPL-3.0, provided you retain attribution to Samuel Seidel and share modifications (including for network/SaaS usage) under AGPL-3.0.
+2. **Commercial License** — if you want to use Samurai Browser in a commercial product, SaaS, or closed-source deployment without AGPL-3.0 obligations, please contact **Samuel Seidel** via GitHub ([`@samuelseidel`](https://github.com/samuelseidel)) for a commercial license.

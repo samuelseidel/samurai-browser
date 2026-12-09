@@ -1,0 +1,23 @@
+[package]
+name = "samurai"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+publish = false
+
+[features]
+default = ["chrome"]
+chrome = ["lb-js/chrome"]
+firefox = ["lb-js/firefox"]
+
+[dependencies]
+lb-js = { path = "../../crates/lb-js", default-features = false }
+lb-persona = { path = "../../crates/lb-persona" }
+lb-net = { path = "../../crates/lb-net" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+url = "2"
+# Signal handling for `tcp-shim` (Linux only).
+libc = "0.2"

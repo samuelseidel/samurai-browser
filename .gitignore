@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bin/samurai"]
+# vendor/ holds patched upstream crates; they are dependencies, not members.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+authors = ["Samuel Seidel"]
+license = "AGPL-3.0-only"
+repository = "https://github.com/samuelseidel/samurai-browser"
+homepage = "https://github.com/samuelseidel/samurai-browser"
+description = "Samurai — razor-thin headless browser written from scratch in Rust"
+rust-version = "1.88"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Size-tuned build for measuring disk footprint.
+[profile.release-small]
+inherits = "release"
+opt-level = "s"
+
+# Forked h2: profile-driven SETTINGS order and pseudo-header order (ADR 0003).
+# Same version as upstream so hyper's h2 dependency resolves to it too.
+# See vendor/h2/LIGHTBROWSER.md.
+[patch.crates-io]
+h2 = { path = "vendor/h2" }
