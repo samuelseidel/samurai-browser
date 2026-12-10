@@ -681,6 +681,28 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
       return cur;
     }
     normalize() {}
+    isSameNode(other) { return this === other; }
+    isEqualNode(other) {
+      if (!other || this._nodeType !== other._nodeType) return false;
+      if (this === other) return true;
+      if (this._nodeType === 3 || this._nodeType === 8) return this.textContent === other.textContent;
+      if (this._nodeType === 1) {
+        if (this._tag !== other._tag || this._ns !== other._ns) return false;
+        const a1 = call("dom.getAttrs", { id: this._id }) || [];
+        const a2 = call("dom.getAttrs", { id: other._id }) || [];
+        if (a1.length !== a2.length) return false;
+        for (let i = 0; i < a1.length; i++) {
+          if (other.getAttribute(a1[i][0]) !== a1[i][1]) return false;
+        }
+      }
+      const c1 = this.childNodes;
+      const c2 = other.childNodes;
+      if (c1.length !== c2.length) return false;
+      for (let i = 0; i < c1.length; i++) {
+        if (!c1[i].isEqualNode(c2[i])) return false;
+      }
+      return true;
+    }
     compareDocumentPosition(other) {
       if (this === other) return 0;
       if (this.contains(other)) return 20;
@@ -1232,6 +1254,19 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     HIGH_INT: 0x8df5,
     UNMASKED_VENDOR_WEBGL: 0x9245,
     UNMASKED_RENDERER_WEBGL: 0x9246,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    UNPACK_FLIP_Y_WEBGL: 0x9240,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    FRAMEBUFFER: 0x8d40,
+    RENDERBUFFER: 0x8d41,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    DEPTH_TEST: 0x0b71,
+    BLEND: 0x0be2,
+    CULL_FACE: 0x0b44,
+    SCISSOR_TEST: 0x0c11,
+    STENCIL_TEST: 0x0b90,
     NO_ERROR: 0,
   };
 
@@ -1312,13 +1347,46 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     bufferData() {}
     createTexture() { return { _h: this._nextHandle++ }; }
     deleteTexture() {}
+    activeTexture() {}
     bindTexture() {}
     texImage2D() {}
+    texSubImage2D() {}
     texParameteri() {}
+    texParameterf() {}
+    generateMipmap() {}
+    pixelStorei() {}
     createFramebuffer() { return { _h: this._nextHandle++ }; }
+    deleteFramebuffer() {}
     bindFramebuffer() {}
+    framebufferTexture2D() {}
+    framebufferRenderbuffer() {}
+    checkFramebufferStatus() { return 0x8cd5; }
     createRenderbuffer() { return { _h: this._nextHandle++ }; }
+    deleteRenderbuffer() {}
     bindRenderbuffer() {}
+    renderbufferStorage() {}
+    createVertexArray() { return { _h: this._nextHandle++ }; }
+    deleteVertexArray() {}
+    bindVertexArray() {}
+    getActiveAttrib() { return { name: "", size: 1, type: 0x1406 }; }
+    getActiveUniform() { return { name: "", size: 1, type: 0x1406 }; }
+    getUniform() { return 0; }
+    colorMask() {}
+    depthMask() {}
+    stencilMask() {}
+    stencilFunc() {}
+    stencilOp() {}
+    cullFace() {}
+    frontFace() {}
+    blendEquation() {}
+    blendFuncSeparate() {}
+    blendEquationSeparate() {}
+    clearDepth() {}
+    clearStencil() {}
+    polygonOffset() {}
+    lineWidth() {}
+    readBuffer() {}
+    drawBuffers() {}
     createShader(type) { return { _h: this._nextHandle++, type, source: "" }; }
     deleteShader() {}
     shaderSource(sh, src) { if (sh) sh.source = String(src); }

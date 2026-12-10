@@ -52,7 +52,7 @@ where
     send_with_limit(io, req, profile, DEFAULT_MAX_BODY).await
 }
 
-/// Open an HTTP/2 connection over `io` shaped by `profile`, send `req` and
+/// Open an HTTP/2 connection over `io` shaped by `profile`, send `req`, and
 /// read the response. Fails with [`NetError::BodyTooLarge`] once the body
 /// exceeds `max_body` bytes. The connection is closed when the response has
 /// been read.
@@ -62,6 +62,23 @@ pub async fn send_with_limit<S>(
     profile: &ClientHelloProfile,
     max_body: usize,
 ) -> Result<RawResponse, NetError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (resp, _client) = connect_and_send(io, req, profile, max_body).await?;
+    Ok(resp)
+}
+
+/// Open an HTTP/2 connection shaped by `profile`, send the first request
+/// before polling the driver (preserving browser SETTINGS / WINDOW_UPDATE /
+/// HEADERS frame ordering), and return the reusable multiplexed `SendRequest`
+/// handle alongside the response.
+pub async fn connect_and_send<S>(
+    io: S,
+    req: &Request,
+    profile: &ClientHelloProfile,
+    max_body: usize,
+) -> Result<(RawResponse, h2::client::SendRequest<Bytes>), NetError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -78,8 +95,12 @@ where
     let end_of_stream = req.body.is_empty();
     let (response, mut stream) = client.send_request(request, end_of_stream)?;
 
-    // The driver writes the preface and frames. It ends when `client` and all
-    // streams are dropped (h2 then sends GOAWAY) or the peer closes.
+    // Keep a reusable handle so subsequent requests to the same origin can
+    // multiplex over this HTTP/2 connection without another TLS handshake.
+    let reusable = client.clone();
+
+    // The driver writes the preface and frames. It ends when all `SendRequest`
+    // clones and active streams are dropped (h2 then sends GOAWAY) or the peer closes.
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             tracing::debug!("h2 connection ended: {e}");
@@ -90,9 +111,33 @@ where
         send_body(&mut stream, req.body.clone()).await?;
     }
 
+    let raw = read_response(response, max_body).await?;
+    Ok((raw, reusable))
+}
+
+/// Send `req` as a new multiplexed stream on an already-established HTTP/2
+/// connection handle.
+pub async fn send_on_existing(
+    client: &h2::client::SendRequest<Bytes>,
+    req: &Request,
+    max_body: usize,
+) -> Result<RawResponse, NetError> {
+    let request = build_request(req)?;
+    let mut ready = client.clone().ready().await?;
+    let end_of_stream = req.body.is_empty();
+    let (response, mut stream) = ready.send_request(request, end_of_stream)?;
+    if !end_of_stream {
+        send_body(&mut stream, req.body.clone()).await?;
+    }
+    read_response(response, max_body).await
+}
+
+async fn read_response(
+    response: h2::client::ResponseFuture,
+    max_body: usize,
+) -> Result<RawResponse, NetError> {
     let response = response.await?;
     let (parts, mut body) = response.into_parts();
-    drop(client);
 
     let mut buf = BytesMut::new();
     while let Some(chunk) = body.data().await {

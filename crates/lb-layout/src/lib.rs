@@ -298,7 +298,14 @@ fn build_taffy_subtree(
 }
 
 fn taffy_style_from_css(cs: &ComputedStyle) -> Style {
-    let mut s = Style::default();
+    let mut s = Style {
+        box_sizing: if cs.get("box-sizing").eq_ignore_ascii_case("border-box") {
+            BoxSizing::BorderBox
+        } else {
+            BoxSizing::ContentBox
+        },
+        ..Style::default()
+    };
     match cs.display() {
         "none" => s.display = Display::None,
         "flex" | "inline-flex" => s.display = Display::Flex,

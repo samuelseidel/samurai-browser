@@ -49,6 +49,8 @@ async fn fetch_captures(
         .unwrap();
     let mut ctx = NetContext::new(Arc::new(persona), Arc::clone(profile)).unwrap();
     ctx.danger_accept_invalid_certs = true;
+    // Verify a fresh TLS ClientHello + H2 preface on every capture.
+    ctx.pool_connections = false;
     // A host name, so SNI is sent as for a real site (none for IP literals).
     let url: url::Url = format!("https://localhost:{}/", server.local_addr().port())
         .parse()

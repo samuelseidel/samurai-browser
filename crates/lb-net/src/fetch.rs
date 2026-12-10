@@ -3,9 +3,10 @@
 //!
 //! Owner: M1 task 5.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -27,6 +28,16 @@ use crate::{decompress, h1, h2};
 const MAX_REDIRECTS: usize = 10;
 /// Time allowed for one TCP connect attempt (per resolved address).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// In-memory per-context DNS cache TTL.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Per-context connection & DNS cache shared across concurrent sub-fetches of
+/// the same browsing context (never global).
+#[derive(Default)]
+struct SharedPool {
+    dns: HashMap<(String, u16), (Instant, Vec<SocketAddr>)>,
+    h2: HashMap<(String, u16), ::h2::client::SendRequest<Bytes>>,
+}
 
 /// An outgoing request. Headers are ordered.
 #[derive(Debug, Clone)]
@@ -94,11 +105,16 @@ pub struct NetContext {
     /// servers with self-signed certificates. Default `false`. Changing it
     /// between requests rebuilds the cached connector.
     pub danger_accept_invalid_certs: bool,
+    /// Reuse established HTTP/2 connections across requests to the same origin.
+    /// Default `true`. Set to `false` when testing fresh TLS handshakes per request.
+    pub pool_connections: bool,
     /// Lazily built, then reused for every https request of this context. The
     /// flag records the `danger_accept_invalid_certs` it was built with.
     connector: Option<(bool, Arc<TlsConnector>)>,
     /// Lazily built DNS resolver (system configuration).
     resolver: Option<hickory_resolver::TokioResolver>,
+    /// Per-context multiplexed HTTP/2 connection pool + DNS cache.
+    pool: Arc<Mutex<SharedPool>>,
 }
 
 impl NetContext {
@@ -119,8 +135,35 @@ impl NetContext {
             proxy: None,
             max_body: 32 << 20,
             danger_accept_invalid_certs: false,
+            pool_connections: true,
             connector: None,
             resolver: None,
+            pool: Arc::new(Mutex::new(SharedPool::default())),
+        })
+    }
+
+    /// Create a lightweight sibling `NetContext` for concurrent sub-requests
+    /// (e.g., parallel `<script src>` prefetch or concurrent JS `fetch()`).
+    ///
+    /// Preserves `persona`, `profile`, `tcp_profile`, `proxy`, `max_body`,
+    /// `danger_accept_invalid_certs`, and shares the per-context TLS connector,
+    /// DNS cache, and multiplexed HTTP/2 connection pool so concurrent requests
+    /// to the same origin reuse a single TCP + TLS + HTTP/2 connection.
+    pub fn fork_subcontext(&mut self) -> Result<Self, NetError> {
+        // Ensure the TLS connector is built once so all sub-contexts share it.
+        let _ = self.tls_connector()?;
+        Ok(Self {
+            persona: Arc::clone(&self.persona),
+            profile: Arc::clone(&self.profile),
+            tcp_profile: self.tcp_profile.clone(),
+            cookies: CookieJar::new(),
+            proxy: self.proxy.clone(),
+            max_body: self.max_body,
+            danger_accept_invalid_certs: self.danger_accept_invalid_certs,
+            pool_connections: self.pool_connections,
+            connector: self.connector.clone(),
+            resolver: self.resolver.clone(),
+            pool: Arc::clone(&self.pool),
         })
     }
 
@@ -179,11 +222,18 @@ impl NetContext {
     }
 
     /// Resolve `host` (no brackets) to socket addresses. IP literals skip DNS.
-    /// Uses hickory with the system configuration and falls back to the
-    /// platform resolver (`getaddrinfo`) if hickory cannot be set up or fails.
+    /// Uses per-context DNS cache (60s TTL), hickory with the system
+    /// configuration, and falls back to `getaddrinfo`.
     async fn resolve(&mut self, host: &str, port: u16) -> Result<Vec<SocketAddr>, NetError> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let key = (host.to_ascii_lowercase(), port);
+        if let Ok(guard) = self.pool.lock()
+            && let Some((ts, cached)) = guard.dns.get(&key)
+            && ts.elapsed() < DNS_CACHE_TTL
+        {
+            return Ok(cached.clone());
         }
         if self.resolver.is_none() {
             match hickory_resolver::TokioResolver::builder_tokio() {
@@ -196,6 +246,9 @@ impl NetContext {
                 Ok(ips) => {
                     let addrs: Vec<_> = ips.iter().map(|ip| SocketAddr::new(ip, port)).collect();
                     if !addrs.is_empty() {
+                        if let Ok(mut guard) = self.pool.lock() {
+                            guard.dns.insert(key, (Instant::now(), addrs.clone()));
+                        }
                         return Ok(addrs);
                     }
                 }
@@ -208,6 +261,9 @@ impl NetContext {
             .collect();
         if addrs.is_empty() {
             return Err(NetError::Dns(format!("{host}: no addresses")));
+        }
+        if let Ok(mut guard) = self.pool.lock() {
+            guard.dns.insert(key, (Instant::now(), addrs.clone()));
         }
         Ok(addrs)
     }
@@ -336,6 +392,31 @@ async fn fetch_once(
         }
     };
 
+    let pool_key = (bare_host.to_ascii_lowercase(), port);
+
+    // Fast path: reuse an already-established HTTP/2 connection to this origin.
+    if https && ctx.pool_connections {
+        let pooled = ctx
+            .pool
+            .lock()
+            .ok()
+            .and_then(|g| g.h2.get(&pool_key).cloned());
+        if let Some(h2_client) = pooled {
+            let wire_h2 = wire(HttpVersion::Http2);
+            match h2::send_on_existing(&h2_client, &wire_h2, ctx.max_body).await {
+                Ok(raw) => {
+                    return finalize_response(ctx, req, raw);
+                }
+                Err(e) => {
+                    tracing::debug!(host = bare_host, error = %e, "pooled h2 failed, reconnecting");
+                    if let Ok(mut g) = ctx.pool.lock() {
+                        g.h2.remove(&pool_key);
+                    }
+                }
+            }
+        }
+    }
+
     let connector = if https {
         Some(ctx.tls_connector()?)
     } else {
@@ -355,6 +436,14 @@ async fn fetch_once(
             let (stream, version) = connector.connect(bare_host, tcp).await?;
             let wire = wire(version);
             match version {
+                HttpVersion::Http2 if ctx.pool_connections => {
+                    let (raw, h2_handle) =
+                        h2::connect_and_send(stream, &wire, &ctx.profile, ctx.max_body).await?;
+                    if let Ok(mut g) = ctx.pool.lock() {
+                        g.h2.insert(pool_key, h2_handle);
+                    }
+                    raw
+                }
                 HttpVersion::Http2 => {
                     h2::send_with_limit(stream, &wire, &ctx.profile, ctx.max_body).await?
                 }
@@ -363,6 +452,14 @@ async fn fetch_once(
         }
     };
 
+    finalize_response(ctx, req, raw)
+}
+
+fn finalize_response(
+    ctx: &mut NetContext,
+    req: &Request,
+    raw: RawResponse,
+) -> Result<(StatusCode, OrderedHeaders, Bytes, HttpVersion), NetError> {
     let set_cookies = header_values(&raw.headers, "set-cookie");
     if !set_cookies.is_empty() {
         ctx.cookies.store_response(&req.url, &set_cookies);

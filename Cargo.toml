@@ -5,12 +5,11 @@ members = ["crates/*", "bin/samurai"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Samuel Seidel"]
 license = "AGPL-3.0-only"
 repository = "https://github.com/samuelseidel/samurai-browser"
-homepage = "https://github.com/samuelseidel/samurai-browser"
 description = "Samurai — razor-thin headless browser written from scratch in Rust"
 rust-version = "1.88"
 

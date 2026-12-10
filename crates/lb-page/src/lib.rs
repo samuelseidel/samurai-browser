@@ -397,6 +397,9 @@ impl Page {
         let deadline = start + opts.max_event_loop_time;
         let wait_until = start + opts.wait_after_load;
         let mut timer_ticks = 0usize;
+        let mut idle_timer_ticks = 0usize;
+        let mut last_dom_ver = self.document.borrow().mutation_version;
+        let mut last_activity = Instant::now();
 
         loop {
             if Instant::now() >= deadline {
@@ -405,40 +408,66 @@ impl Page {
 
             let mut did_work = false;
 
-            // 1. Execute any dynamically injected `<script>` tags (SPA chunks).
-            loop {
-                let script_id = runtime.borrow_mut().pending_dynamic_scripts.pop_front();
-                let Some(script_id) = script_id else {
-                    break;
-                };
-                let (_, runnable) = classify_script(&self.document.borrow(), script_id);
-                if runnable {
-                    self.run_script_node(net, realm, runtime, script_id, None, opts.block_trackers)
+            // 1. Prefetch & execute dynamically injected `<script>` tags (SPA chunks) concurrently.
+            let dyn_scripts: Vec<NodeId> = {
+                let mut rt = runtime.borrow_mut();
+                rt.pending_dynamic_scripts.drain(..).collect()
+            };
+            if !dyn_scripts.is_empty() {
+                let base_url = runtime.borrow().url.clone();
+                let jobs = collect_prefetch_jobs(
+                    net,
+                    &self.document.borrow(),
+                    &base_url,
+                    &dyn_scripts,
+                    opts.block_trackers,
+                );
+                let prefetched = prefetch_external_scripts(net, &base_url, jobs).await;
+                for script_id in dyn_scripts {
+                    let (_, runnable) = classify_script(&self.document.borrow(), script_id);
+                    if runnable {
+                        self.run_script_node(
+                            net,
+                            realm,
+                            runtime,
+                            script_id,
+                            Some(&prefetched),
+                            opts.block_trackers,
+                        )
                         .await;
-                    did_work = true;
-                }
-                if Instant::now() >= deadline {
-                    return;
+                        did_work = true;
+                        last_activity = Instant::now();
+                        idle_timer_ticks = 0;
+                    }
+                    if Instant::now() >= deadline {
+                        return;
+                    }
                 }
             }
 
-            // 2. Drive any queued JS `fetch()` / async `XMLHttpRequest` calls over `lb-net`.
-            loop {
-                let pending = runtime.borrow_mut().pending_fetches.pop_front();
-                let Some(pending) = pending else {
-                    break;
-                };
+            // 2. Drive all queued JS `fetch()` / async `XMLHttpRequest` calls concurrently over `lb-net`.
+            let fetch_batch: Vec<PendingFetch> = {
+                let mut rt = runtime.borrow_mut();
+                rt.pending_fetches.drain(..).collect()
+            };
+            if !fetch_batch.is_empty() {
                 did_work = true;
-                let outcome = execute_subfetch(net, runtime, pending, opts.block_trackers).await;
-                self.fetches_completed += 1;
-                let payload = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
-                if let Err(e) = realm.dispatch_event("net.fetchResolve", &payload) {
-                    self.script_errors.push(e.message);
+                let outcomes =
+                    execute_subfetches_parallel(net, runtime, fetch_batch, opts.block_trackers)
+                        .await;
+                for outcome in outcomes {
+                    self.fetches_completed += 1;
+                    let payload = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
+                    if let Err(e) = realm.dispatch_event("net.fetchResolve", &payload) {
+                        self.script_errors.push(e.message);
+                    }
+                    realm.perform_microtask_checkpoint();
+                    if Instant::now() >= deadline {
+                        return;
+                    }
                 }
-                realm.perform_microtask_checkpoint();
-                if Instant::now() >= deadline {
-                    return;
-                }
+                last_activity = Instant::now();
+                idle_timer_ticks = 0;
             }
 
             // 3. Fire all due timers.
@@ -449,15 +478,38 @@ impl Page {
                 };
                 timer_ticks += 1;
                 did_work = true;
+                let dom_before = self.document.borrow().mutation_version;
+                let net_before = {
+                    let rt = runtime.borrow();
+                    (rt.pending_fetches.len(), rt.pending_dynamic_scripts.len())
+                };
                 if let Err(e) =
                     realm.dispatch_event("timer.fire", &json!({ "id": timer_id }).to_string())
                 {
                     self.script_errors.push(e.message);
                 }
                 realm.perform_microtask_checkpoint();
+                let dom_after = self.document.borrow().mutation_version;
+                let net_after = {
+                    let rt = runtime.borrow();
+                    (rt.pending_fetches.len(), rt.pending_dynamic_scripts.len())
+                };
+                if dom_after != dom_before || net_after != net_before {
+                    last_activity = Instant::now();
+                    idle_timer_ticks = 0;
+                } else {
+                    idle_timer_ticks += 1;
+                }
                 if Instant::now() >= deadline {
                     return;
                 }
+            }
+
+            let cur_dom_ver = self.document.borrow().mutation_version;
+            if cur_dom_ver != last_dom_ver {
+                last_dom_ver = cur_dom_ver;
+                last_activity = Instant::now();
+                idle_timer_ticks = 0;
             }
 
             if did_work {
@@ -469,8 +521,9 @@ impl Page {
             let next_oneshot = runtime.borrow().next_timer_due(false);
             let next_any = runtime.borrow().next_timer_due(true);
 
-            // Wait for any one-shot timer due within 1.5 s (typical SPA hydration/debounce)
-            // OR any timer during an explicit `--wait-ms` window.
+            // Wait for short hydration timers (<= 500 ms) while network/DOM activity
+            // is still recent (< 800 ms) and we haven't spun on no-op heartbeat timers,
+            // OR honor an explicit `--wait-ms` window.
             let target_wake = if now < wait_until {
                 Some(
                     next_any
@@ -478,7 +531,11 @@ impl Page {
                         .min(deadline),
                 )
             } else if let Some(due) = next_oneshot {
-                if due <= now + Duration::from_millis(1500) && timer_ticks < opts.max_timer_ticks {
+                if due <= now + Duration::from_millis(500)
+                    && idle_timer_ticks < 6
+                    && now.duration_since(last_activity) < Duration::from_millis(800)
+                    && timer_ticks < opts.max_timer_ticks
+                {
                     Some(due.min(deadline))
                 } else {
                     None
@@ -643,30 +700,15 @@ async fn prefetch_external_scripts(
         return HashMap::new();
     }
 
-    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let sem = Arc::new(tokio::sync::Semaphore::new(12));
     let mut handles = Vec::with_capacity(jobs.len());
     for (id, url, cookie_hdr) in jobs {
-        let persona = Arc::clone(&net.persona);
-        let profile = Arc::clone(&net.profile);
-        let proxy = net.proxy.clone();
-        let tcp_profile = net.tcp_profile.clone();
-        let max_body = net.max_body;
-        let insecure = net.danger_accept_invalid_certs;
+        let sub_res = net.fork_subcontext().map_err(|e| e.to_string());
         let base_str = base_url.as_str().to_owned();
         let sem = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
-            let res = (|| -> Result<NetContext, String> {
-                let mut sub = NetContext::new(persona, profile).map_err(|e| e.to_string())?;
-                sub.danger_accept_invalid_certs = insecure;
-                sub.proxy = proxy;
-                sub.max_body = max_body;
-                if let Some(tcp) = tcp_profile {
-                    sub = sub.with_tcp_profile(tcp).map_err(|e| e.to_string())?;
-                }
-                Ok(sub)
-            })();
-            let out = match res {
+            let out = match sub_res {
                 Ok(mut sub) => {
                     let mut req = Request::get(url);
                     req.headers.push(("Referer".into(), base_str));
@@ -756,97 +798,141 @@ fn is_tracker_url(url: &Url) -> bool {
         || h.starts_with("ccm.")
 }
 
-async fn execute_subfetch(
+async fn execute_subfetches_parallel(
     net: &mut NetContext,
     runtime: &Rc<RefCell<WebRuntime>>,
-    pending: PendingFetch,
+    batch: Vec<PendingFetch>,
     block_trackers: bool,
-) -> FetchOutcome {
+) -> Vec<FetchOutcome> {
     let base = runtime.borrow().url.clone();
-    let parsed = match base.join(&pending.url) {
-        Ok(u) => u,
-        Err(e) => {
-            return FetchOutcome {
+    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let mut slots: Vec<Option<FetchOutcome>> = vec![None; batch.len()];
+    let mut handles = Vec::new();
+
+    for (idx, pending) in batch.into_iter().enumerate() {
+        let parsed = match base.join(&pending.url) {
+            Ok(u) => u,
+            Err(e) => {
+                slots[idx] = Some(FetchOutcome {
+                    id: pending.id,
+                    status: 0,
+                    status_text: String::new(),
+                    headers: Vec::new(),
+                    body: String::new(),
+                    url: pending.url,
+                    redirected: false,
+                    error: Some(format!("invalid fetch url: {e}")),
+                });
+                continue;
+            }
+        };
+        if block_trackers && is_tracker_url(&parsed) {
+            slots[idx] = Some(FetchOutcome {
                 id: pending.id,
-                status: 0,
-                status_text: String::new(),
+                status: 204,
+                status_text: "No Content".into(),
                 headers: Vec::new(),
                 body: String::new(),
-                url: pending.url,
+                url: parsed.as_str().to_owned(),
                 redirected: false,
-                error: Some(format!("invalid fetch url: {e}")),
-            };
-        }
-    };
-    if block_trackers && is_tracker_url(&parsed) {
-        return FetchOutcome {
-            id: pending.id,
-            status: 204,
-            status_text: "No Content".into(),
-            headers: Vec::new(),
-            body: String::new(),
-            url: parsed.as_str().to_owned(),
-            redirected: false,
-            error: None,
-        };
-    }
-    let method = Method::from_bytes(pending.method.as_bytes()).unwrap_or(Method::GET);
-    let mut headers = pending.headers;
-    if !headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
-    {
-        headers.push(("Referer".into(), base.as_str().to_owned()));
-    }
-    if !headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
-    {
-        headers.push(("Sec-Fetch-Dest".into(), "empty".into()));
-    }
-    let req = Request {
-        method,
-        url: parsed.clone(),
-        headers,
-        body: Bytes::from(pending.body),
-    };
-    match tokio::time::timeout(Duration::from_secs(6), lb_net::fetch(net, req)).await {
-        Ok(Ok(resp)) => {
-            sync_cookies_into_runtime(net, runtime);
-            let redirected = resp.final_url != parsed;
-            let status_text = resp.status.canonical_reason().unwrap_or("").to_owned();
-            FetchOutcome {
-                id: pending.id,
-                status: resp.status.as_u16(),
-                status_text,
-                headers: resp.headers,
-                body: String::from_utf8_lossy(&resp.body).into_owned(),
-                url: resp.final_url.as_str().to_owned(),
-                redirected,
                 error: None,
-            }
+            });
+            continue;
         }
-        Ok(Err(e)) => FetchOutcome {
-            id: pending.id,
-            status: 0,
-            status_text: String::new(),
-            headers: Vec::new(),
-            body: String::new(),
-            url: parsed.as_str().to_owned(),
-            redirected: false,
-            error: Some(e.to_string()),
-        },
-        Err(_) => FetchOutcome {
-            id: pending.id,
-            status: 0,
-            status_text: String::new(),
-            headers: Vec::new(),
-            body: String::new(),
-            url: parsed.as_str().to_owned(),
-            redirected: false,
-            error: Some("fetch timed out".into()),
-        },
+        let method = Method::from_bytes(pending.method.as_bytes()).unwrap_or(Method::GET);
+        let mut headers = pending.headers;
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        {
+            headers.push(("Referer".into(), base.as_str().to_owned()));
+        }
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
+        {
+            headers.push(("Sec-Fetch-Dest".into(), "empty".into()));
+        }
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            && let Some(c) = net.cookies.header_for(&parsed)
+        {
+            headers.push(("Cookie".into(), c));
+        }
+        let req = Request {
+            method,
+            url: parsed.clone(),
+            headers,
+            body: Bytes::from(pending.body),
+        };
+        let sub_res = net.fork_subcontext().map_err(|e| e.to_string());
+        let sem = Arc::clone(&sem);
+        let fetch_id = pending.id;
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let resp_res = match sub_res {
+                Ok(mut sub) => {
+                    match tokio::time::timeout(Duration::from_secs(6), lb_net::fetch(&mut sub, req))
+                        .await
+                    {
+                        Ok(Ok(r)) => Ok(r),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("fetch timed out".into()),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            (idx, fetch_id, parsed, resp_res)
+        }));
     }
+
+    let mut any_cookies = false;
+    for h in handles {
+        if let Ok((idx, fetch_id, parsed, res)) = h.await {
+            let outcome = match res {
+                Ok(resp) => {
+                    let set_cookies: Vec<String> = resp
+                        .headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                        .map(|(_, v)| v.clone())
+                        .collect();
+                    if !set_cookies.is_empty() {
+                        net.cookies.store_response(&resp.final_url, &set_cookies);
+                        any_cookies = true;
+                    }
+                    let redirected = resp.final_url != parsed;
+                    let status_text = resp.status.canonical_reason().unwrap_or("").to_owned();
+                    FetchOutcome {
+                        id: fetch_id,
+                        status: resp.status.as_u16(),
+                        status_text,
+                        headers: resp.headers,
+                        body: String::from_utf8_lossy(&resp.body).into_owned(),
+                        url: resp.final_url.as_str().to_owned(),
+                        redirected,
+                        error: None,
+                    }
+                }
+                Err(err) => FetchOutcome {
+                    id: fetch_id,
+                    status: 0,
+                    status_text: String::new(),
+                    headers: Vec::new(),
+                    body: String::new(),
+                    url: parsed.as_str().to_owned(),
+                    redirected: false,
+                    error: Some(err),
+                },
+            };
+            slots[idx] = Some(outcome);
+        }
+    }
+    if any_cookies {
+        sync_cookies_into_runtime(net, runtime);
+    }
+    slots.into_iter().flatten().collect()
 }
 
 fn sync_cookies_into_runtime(net: &NetContext, runtime: &Rc<RefCell<WebRuntime>>) {

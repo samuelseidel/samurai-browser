@@ -186,11 +186,13 @@ async fn offline_audio_context_renders_deterministic_persona_samples() {
 async fn lazy_layout_font_metrics_and_persona_env_surfaces_work() {
     let html = r#"<!doctype html><html><head><style>
       #box { display: flex; width: 240px; height: 84px; padding: 10px; }
+      #bbox { display: flex; box-sizing: border-box; width: 240px; height: 84px; padding: 10px; }
       #f-arial { font-family: Arial, serif; font-size: 72px; display: inline-block; }
       #f-times { font-family: "Times New Roman", serif; font-size: 72px; display: inline-block; }
       #f-mono  { font-family: "Courier New", monospace; font-size: 72px; display: inline-block; }
     </style></head><body>
       <div id="box"><span>Hello</span></div>
+      <div id="bbox"><span>BorderBox</span></div>
       <span id="f-arial">mmmmmmmmmmlli</span>
       <span id="f-times">mmmmmmmmmmlli</span>
       <span id="f-mono">mmmmmmmmmmlli</span>
@@ -224,6 +226,7 @@ async fn lazy_layout_font_metrics_and_persona_env_surfaces_work() {
     let eval = r#"JSON.stringify({
       boxRect: document.getElementById('box').getBoundingClientRect().toJSON(),
       boxOffsetW: document.getElementById('box').offsetWidth,
+      bboxOffsetW: document.getElementById('bbox').offsetWidth,
       boxDisplay: getComputedStyle(document.getElementById('box')).display,
       hitBoxId: document.elementFromPoint(5, 5)?.id || null,
       hitSpanTag: document.elementFromPoint(15, 15)?.tagName || null,
@@ -246,8 +249,10 @@ async fn lazy_layout_font_metrics_and_persona_env_surfaces_work() {
     })"#;
 
     let out = run_eval(html, persona, eval).await;
-    assert_eq!(out["boxOffsetW"], 240);
-    assert_eq!(out["boxRect"]["height"], 84.0);
+    // CSS default is content-box (240 + 2*10 padding = 260; 84 + 2*10 = 104); border-box stays 240.
+    assert_eq!(out["boxOffsetW"], 260);
+    assert_eq!(out["boxRect"]["height"], 104.0);
+    assert_eq!(out["bboxOffsetW"], 240);
     assert_eq!(out["boxDisplay"], "flex");
     assert_eq!(out["hitBoxId"], "box");
     assert_eq!(out["hitSpanTag"], "SPAN");
