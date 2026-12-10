@@ -1,0 +1,81 @@
+{
+  "family": "chrome",
+  "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
+  "accept_language": "en-US,en;q=0.9",
+  "sec_ch_ua": "\"Google Chrome\";v=\"153\", \"Not_A Brand\";v=\"8\", \"Chromium\";v=\"153\"",
+  "sec_ch_ua_platform": "Windows",
+  "sec_ch_ua_mobile": "?0",
+  "tls_profile_id": "chrome_153_linux",
+  "tcp_profile_id": "windows_65535",
+  "screen": {
+    "width": 1920,
+    "height": 1080,
+    "avail_width": 1920,
+    "avail_height": 1040,
+    "inner_width": 1920,
+    "inner_height": 1040,
+    "color_depth": 24,
+    "device_pixel_ratio": 1.0
+  },
+  "hardware": {
+    "platform": "Win32",
+    "concurrency": 8,
+    "device_memory": 8,
+    "max_touch_points": 0,
+    "gpu_vendor": "Google Inc. (NVIDIA)",
+    "gpu_renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    "webgl_max_texture_size": 16384,
+    "webgl_max_viewport_dims": [32767, 32767],
+    "webgl_extensions": [
+      "ANGLE_instanced_arrays",
+      "EXT_blend_minmax",
+      "EXT_color_buffer_half_float",
+      "EXT_float_blend",
+      "EXT_frag_depth",
+      "EXT_shader_texture_lod",
+      "EXT_texture_compression_bptc",
+      "EXT_texture_compression_rgtc",
+      "EXT_texture_filter_anisotropic",
+      "OES_element_index_uint",
+      "OES_fbo_render_mipmap",
+      "OES_standard_derivatives",
+      "OES_texture_float",
+      "OES_texture_float_linear",
+      "OES_texture_half_float",
+      "OES_texture_half_float_linear",
+      "OES_vertex_array_object",
+      "WEBGL_color_buffer_float",
+      "WEBGL_compressed_texture_s3tc",
+      "WEBGL_compressed_texture_s3tc_srgb",
+      "WEBGL_debug_renderer_info",
+      "WEBGL_debug_shaders",
+      "WEBGL_depth_texture",
+      "WEBGL_draw_buffers",
+      "WEBGL_lose_context"
+    ]
+  },
+  "locale": {
+    "language": "en-US",
+    "languages": ["en-US", "en"],
+    "timezone": "America/New_York",
+    "timezone_offset_minutes": 300
+  },
+  "seeds": {
+    "canvas": [83, 97, 109, 117, 114, 97, 105, 67, 97, 110, 118, 97, 115, 48, 49, 33],
+    "webgl": [83, 97, 109, 117, 114, 97, 105, 87, 101, 98, 71, 76, 48, 50, 33, 33],
+    "audio": [83, 97, 109, 117, 114, 97, 105, 65, 117, 100, 105, 111, 48, 51, 33, 33]
+  },
+  "fonts": [
+    "Arial",
+    "Calibri",
+    "Cambria",
+    "Consolas",
+    "Courier New",
+    "Georgia",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana"
+  ]
+}

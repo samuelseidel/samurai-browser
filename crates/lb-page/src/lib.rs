@@ -231,6 +231,7 @@ impl Page {
             self.final_url = rt.url.clone();
         }
 
+        runtime.borrow_mut().clear_caches();
         realm.low_memory_notification();
         self.realm = Some(realm);
         self.runtime = Some(runtime);
@@ -648,6 +649,8 @@ async fn prefetch_external_scripts(
         let persona = Arc::clone(&net.persona);
         let profile = Arc::clone(&net.profile);
         let proxy = net.proxy.clone();
+        let tcp_profile = net.tcp_profile.clone();
+        let max_body = net.max_body;
         let insecure = net.danger_accept_invalid_certs;
         let base_str = base_url.as_str().to_owned();
         let sem = Arc::clone(&sem);
@@ -657,6 +660,10 @@ async fn prefetch_external_scripts(
                 let mut sub = NetContext::new(persona, profile).map_err(|e| e.to_string())?;
                 sub.danger_accept_invalid_certs = insecure;
                 sub.proxy = proxy;
+                sub.max_body = max_body;
+                if let Some(tcp) = tcp_profile {
+                    sub = sub.with_tcp_profile(tcp).map_err(|e| e.to_string())?;
+                }
                 Ok(sub)
             })();
             let out = match res {

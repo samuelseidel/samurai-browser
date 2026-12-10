@@ -6,16 +6,21 @@
 //! [`lb_js::HostHandler`] and pairs with `runtime.js` (compiled once into a
 //! startup snapshot by `lb-js`).
 
+pub mod audio;
+pub mod webgl;
+
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lb_dom::{Document, Namespace, NodeId, NodeKind};
 use lb_js::{HostHandler, JsError};
+use lb_layout::LayoutEngine;
+use lb_paint::Canvas2D;
 use lb_persona::sfc32::Sfc32;
-use lb_persona::{BrowserFamily, OsFamily, Persona};
+use lb_persona::{BrowserFamily, Persona};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -103,6 +108,8 @@ pub struct WebRuntime {
     next_timer_id: u32,
     started_at: Instant,
     rng: Sfc32,
+    canvases: HashMap<NodeId, Canvas2D>,
+    layout: LayoutEngine,
 }
 
 impl WebRuntime {
@@ -142,7 +149,14 @@ impl WebRuntime {
             next_timer_id: 1,
             started_at: Instant::now(),
             rng: Sfc32::new(seed),
+            canvases: HashMap::new(),
+            layout: LayoutEngine::new(),
         }
+    }
+
+    /// Release lazily-built layout and style caches (e.g. when a page goes idle).
+    pub fn clear_caches(&mut self) {
+        self.layout.clear();
     }
 
     pub fn set_sync_fetcher(&mut self, f: SyncFetchFn) {
@@ -151,24 +165,22 @@ impl WebRuntime {
 
     /// Build the immutable JSON config passed into `runtime.js` from `Arc<Persona>`.
     pub fn bootstrap_config_json(&self) -> String {
-        let platform = match self.persona.ua_os() {
-            Some(OsFamily::Windows) => "Win32",
-            Some(OsFamily::Macos) => "MacIntel",
-            Some(OsFamily::Linux) => "Linux x86_64",
-            None => "Win32",
+        let p = &self.persona;
+        let languages = if p.locale.languages.is_empty() {
+            parse_accept_language(&p.accept_language)
+        } else {
+            p.locale.languages.clone()
         };
-        let languages = parse_accept_language(&self.persona.accept_language);
-        let user_agent_data = if self.persona.family == BrowserFamily::Chrome {
-            let brands = self
-                .persona
+        let user_agent_data = if p.family == BrowserFamily::Chrome {
+            let brands = p
                 .sec_ch_ua
                 .as_deref()
                 .map(parse_sec_ch_ua)
                 .unwrap_or_default();
             Some(json!({
                 "brands": brands,
-                "mobile": self.persona.sec_ch_ua_mobile.as_deref() == Some("?1"),
-                "platform": self.persona.sec_ch_ua_platform.as_deref().unwrap_or("Windows"),
+                "mobile": p.sec_ch_ua_mobile.as_deref() == Some("?1"),
+                "platform": p.sec_ch_ua_platform.as_deref().unwrap_or("Windows"),
             }))
         } else {
             None
@@ -180,12 +192,39 @@ impl WebRuntime {
         json!({
             "url": self.url.as_str(),
             "referrer": self.referrer,
-            "family": self.persona.family.as_str(),
-            "userAgent": self.persona.user_agent,
-            "platform": platform,
+            "family": p.family.as_str(),
+            "userAgent": p.user_agent,
+            "platform": p.hardware.platform,
             "languages": languages,
             "userAgentData": user_agent_data,
             "timeOrigin": time_origin,
+            "screen": {
+                "width": p.screen.width,
+                "height": p.screen.height,
+                "availWidth": p.screen.avail_width,
+                "availHeight": p.screen.avail_height,
+                "innerWidth": p.screen.inner_width,
+                "innerHeight": p.screen.inner_height,
+                "colorDepth": p.screen.color_depth,
+                "devicePixelRatio": p.screen.device_pixel_ratio,
+            },
+            "hardware": {
+                "platform": p.hardware.platform,
+                "concurrency": p.hardware.concurrency,
+                "deviceMemory": p.hardware.device_memory,
+                "maxTouchPoints": p.hardware.max_touch_points,
+                "gpuVendor": p.hardware.gpu_vendor,
+                "gpuRenderer": p.hardware.gpu_renderer,
+                "webglMaxTextureSize": p.hardware.webgl_max_texture_size,
+                "webglMaxViewportDims": p.hardware.webgl_max_viewport_dims,
+                "webglExtensions": p.hardware.webgl_extensions,
+            },
+            "locale": {
+                "language": p.locale.language,
+                "languages": languages,
+                "timezone": p.locale.timezone,
+                "timezoneOffsetMinutes": p.locale.timezone_offset_minutes,
+            },
         })
         .to_string()
     }
@@ -845,8 +884,220 @@ impl WebRuntime {
                 Ok(json!(uuid))
             }
 
+            // ---- Canvas 2D (lazy CPU rasterizer via lb-paint) ----
+            "canvas.op" => {
+                let id = NodeId(req_u32(arg, "id")?);
+                let cmd = req_str(arg, "cmd")?;
+                let c = self.ensure_canvas(id);
+                match cmd {
+                    "resize" => {
+                        let w = arg["w"].as_u64().unwrap_or(300) as u32;
+                        let h = arg["h"].as_u64().unwrap_or(150) as u32;
+                        c.resize(w, h);
+                    }
+                    "setFillStyle" => {
+                        if let Some(s) = arg["value"].as_str() {
+                            c.set_fill_style(s);
+                        }
+                    }
+                    "setStrokeStyle" => {
+                        if let Some(s) = arg["value"].as_str() {
+                            c.set_stroke_style(s);
+                        }
+                    }
+                    "setLineWidth" => {
+                        if let Some(w) = arg["value"].as_f64() {
+                            c.set_line_width(w as f32);
+                        }
+                    }
+                    "setGlobalAlpha" => {
+                        if let Some(a) = arg["value"].as_f64() {
+                            c.set_global_alpha(a as f32);
+                        }
+                    }
+                    "setFont" => {
+                        if let Some(f) = arg["value"].as_str() {
+                            c.set_font(f);
+                        }
+                    }
+                    "save" => c.save(),
+                    "restore" => c.restore(),
+                    "translate" => c.translate(f32_arg(arg, "x"), f32_arg(arg, "y")),
+                    "scale" => c.scale(f32_arg(arg, "x"), f32_arg(arg, "y")),
+                    "rotate" => c.rotate(f32_arg(arg, "angle")),
+                    "setTransform" => c.set_transform(
+                        f32_arg(arg, "a"),
+                        f32_arg(arg, "b"),
+                        f32_arg(arg, "c"),
+                        f32_arg(arg, "d"),
+                        f32_arg(arg, "e"),
+                        f32_arg(arg, "f"),
+                    ),
+                    "resetTransform" => c.reset_transform(),
+                    "fillRect" => c.fill_rect(
+                        f32_arg(arg, "x"),
+                        f32_arg(arg, "y"),
+                        f32_arg(arg, "w"),
+                        f32_arg(arg, "h"),
+                    ),
+                    "strokeRect" => c.stroke_rect(
+                        f32_arg(arg, "x"),
+                        f32_arg(arg, "y"),
+                        f32_arg(arg, "w"),
+                        f32_arg(arg, "h"),
+                    ),
+                    "clearRect" => c.clear_rect(
+                        f32_arg(arg, "x"),
+                        f32_arg(arg, "y"),
+                        f32_arg(arg, "w"),
+                        f32_arg(arg, "h"),
+                    ),
+                    "beginPath" => c.begin_path(),
+                    "moveTo" => c.move_to(f32_arg(arg, "x"), f32_arg(arg, "y")),
+                    "lineTo" => c.line_to(f32_arg(arg, "x"), f32_arg(arg, "y")),
+                    "quadTo" => c.quad_to(
+                        f32_arg(arg, "cx"),
+                        f32_arg(arg, "cy"),
+                        f32_arg(arg, "x"),
+                        f32_arg(arg, "y"),
+                    ),
+                    "cubicTo" => c.cubic_to(
+                        f32_arg(arg, "x1"),
+                        f32_arg(arg, "y1"),
+                        f32_arg(arg, "x2"),
+                        f32_arg(arg, "y2"),
+                        f32_arg(arg, "x"),
+                        f32_arg(arg, "y"),
+                    ),
+                    "rect" => c.rect(
+                        f32_arg(arg, "x"),
+                        f32_arg(arg, "y"),
+                        f32_arg(arg, "w"),
+                        f32_arg(arg, "h"),
+                    ),
+                    "arc" => c.arc(
+                        f32_arg(arg, "x"),
+                        f32_arg(arg, "y"),
+                        f32_arg(arg, "r"),
+                        f32_arg(arg, "start"),
+                        f32_arg(arg, "end"),
+                        arg["ccw"].as_bool().unwrap_or(false),
+                    ),
+                    "closePath" => c.close_path(),
+                    "fill" => c.fill(),
+                    "stroke" => c.stroke(),
+                    "fillText" => {
+                        let text = arg["text"].as_str().unwrap_or("");
+                        c.draw_text(text, f32_arg(arg, "x"), f32_arg(arg, "y"), false);
+                    }
+                    "strokeText" => {
+                        let text = arg["text"].as_str().unwrap_or("");
+                        c.draw_text(text, f32_arg(arg, "x"), f32_arg(arg, "y"), true);
+                    }
+                    _ => {}
+                }
+                Ok(Value::Null)
+            }
+            "canvas.measureText" => {
+                let id = NodeId(req_u32(arg, "id")?);
+                let text = arg["text"].as_str().unwrap_or("");
+                let w = self.ensure_canvas(id).measure_text_width(text);
+                Ok(json!({ "width": w }))
+            }
+            "canvas.getImageData" => {
+                let id = NodeId(req_u32(arg, "id")?);
+                let sx = arg["x"].as_i64().unwrap_or(0) as i32;
+                let sy = arg["y"].as_i64().unwrap_or(0) as i32;
+                let sw = arg["w"].as_u64().unwrap_or(1).clamp(1, 4096) as u32;
+                let sh = arg["h"].as_u64().unwrap_or(1).clamp(1, 4096) as u32;
+                let seed = self.persona.seeds.canvas;
+                let pixels = self.ensure_canvas(id).get_image_data(sx, sy, sw, sh, seed);
+                Ok(json!(pixels))
+            }
+            "canvas.toDataURL" => {
+                let id = NodeId(req_u32(arg, "id")?);
+                let seed = self.persona.seeds.canvas;
+                let png = self.ensure_canvas(id).to_png_bytes(seed)?;
+                Ok(json!(format!("data:image/png;base64,{}", b64_encode(&png))))
+            }
+
+            // ---- WebGL readback ----
+            "webgl.readPixels" => {
+                let w = arg["w"].as_u64().unwrap_or(1).clamp(1, 1024) as u32;
+                let h = arg["h"].as_u64().unwrap_or(1).clamp(1, 1024) as u32;
+                let clear = [
+                    arg["clear"][0].as_f64().unwrap_or(0.0) as f32,
+                    arg["clear"][1].as_f64().unwrap_or(0.0) as f32,
+                    arg["clear"][2].as_f64().unwrap_or(0.0) as f32,
+                    arg["clear"][3].as_f64().unwrap_or(1.0) as f32,
+                ];
+                let draws = arg["draws"].as_u64().unwrap_or(0) as u32;
+                let pixels =
+                    webgl::seeded_read_pixels(w, h, clear, draws, self.persona.seeds.webgl);
+                Ok(json!(pixels))
+            }
+
+            // ---- OfflineAudioContext DSP ----
+            "audio.render" => {
+                let params: audio::AudioRenderParams =
+                    serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?;
+                let samples = audio::render_offline_audio(&params, self.persona.seeds.audio);
+                Ok(json!(samples))
+            }
+
+            // ---- Lazy CSS + Taffy Layout ----
+            "layout.rect" => {
+                let id = NodeId(req_u32(arg, "id")?);
+                let doc = self.document.borrow();
+                let r = self.layout.rect_of(&doc, &self.persona, id);
+                Ok(json!({
+                    "x": r.x,
+                    "y": r.y,
+                    "width": r.width,
+                    "height": r.height,
+                }))
+            }
+            "layout.computedStyle" => {
+                let id = NodeId(req_u32(arg, "id")?);
+                let doc = self.document.borrow();
+                let style = self.layout.computed_style(&doc, id);
+                Ok(json!(style.props))
+            }
+            "layout.elementFromPoint" => {
+                let x = f32_arg(arg, "x");
+                let y = f32_arg(arg, "y");
+                let doc = self.document.borrow();
+                Ok(opt_id(self.layout.element_from_point(
+                    &doc,
+                    &self.persona,
+                    x,
+                    y,
+                )))
+            }
+
             other => Err(format!("unknown host op: {other}")),
         }
+    }
+
+    fn ensure_canvas(&mut self, id: NodeId) -> &mut Canvas2D {
+        if !self.canvases.contains_key(&id) {
+            let (w, h) = {
+                let doc = self.document.borrow();
+                let w = doc
+                    .get_attribute(id, "width")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(300);
+                let h = doc
+                    .get_attribute(id, "height")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(150);
+                (w, h)
+            };
+            self.canvases.insert(id, Canvas2D::new(w, h));
+        }
+        self.canvases
+            .get_mut(&id)
+            .expect("canvas inserted immediately above")
     }
 
     fn storage_map(&self, kind: &str) -> &BTreeMap<String, String> {
@@ -884,6 +1135,10 @@ fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v[key]
         .as_str()
         .ok_or_else(|| format!("missing string field {key:?}"))
+}
+
+fn f32_arg(v: &Value, key: &str) -> f32 {
+    v[key].as_f64().unwrap_or(0.0) as f32
 }
 
 #[derive(Deserialize)]

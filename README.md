@@ -8,12 +8,12 @@
   <strong>A razor-thin headless browser written from scratch in Rust.</strong>
 </p>
 
-No GUI. Stock Playwright and Puppeteer control over the Chrome DevTools Protocol (CDP), plus a fast native HTTP `/render` endpoint. Built for low memory footprint, high throughput, and consistent browser personas — from TCP SYN and TLS ClientHello to HTTP/2 frames, embedded V8 JavaScript execution, and device surfaces.
+No GUI. Exposes a core Chrome DevTools Protocol (CDP) WebSocket subset (`Browser`, `Target`, `Page`, `Runtime`, `DOM` — full Playwright `connectOverCDP` domain parity is tracked in M3/M5) alongside a fast native HTTP `POST /render` endpoint. Built for low memory footprint, high throughput, and consistent browser personas — from TCP SYN and TLS ClientHello to HTTP/2 frames, embedded V8 JavaScript execution, lazy layout, and deterministic device surfaces.
 
 [![CI](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
-> **Status:** **M1 (Network: BoringSSL TLS/H2 + SOCKS5/HTTP proxies)**, **M1b (TCP/IP stack shaping)**, **M2 core (Arena DOM + `html5ever` + CSS selectors + embedded V8 158 with startup snapshots + Web APIs + event loop)**, and **M3 core (CDP WebSocket + `samurai serve` `/render` API)** are implemented and verified. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** **M1 (BoringSSL TLS/H2 + SOCKS5/HTTP proxies)**, **M1b (TCP/IP stack shaping)**, **M2 core (Arena DOM + `html5ever` + CSS selectors + embedded V8 158 with startup snapshots + Web APIs + event loop)**, **M3 core (lazy CSS cascade + on-demand `taffy` layout + core CDP WebSocket & `samurai serve` `/render` API)**, and **M4 Chrome device fingerprints (Persona v2 + `R01–R10` validation, CPU Canvas 2D, WebGL/WebGL2, `OfflineAudioContext`, persona font metrics, `screen`/`matchMedia`/`Intl`/WebRTC)** are implemented and verified on loopback. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
@@ -79,8 +79,11 @@ cargo build --release
 ./target/release/samurai fetch https://example.com --no-js --dump html
 ./target/release/samurai fetch https://example.com --proxy socks5h://127.0.0.1:9050 --dump text
 
+# Fetch with a validated Persona v2 JSON file
+./target/release/samurai fetch https://example.com --persona profiles/personas/chrome_153_win10.json --dump text
+
 # Start the CDP WebSocket + POST /render server
-./target/release/samurai serve --host 127.0.0.1 --port 9222
+./target/release/samurai serve --host 127.0.0.1 --port 9222 --persona profiles/personas/chrome_153_win10.json
 
 # Build Firefox family
 cargo build --release --no-default-features --features firefox
@@ -125,8 +128,8 @@ sudo cargo test -p lb-net --test tcp_fingerprint -- --nocapture --test-threads=1
 | **M1 Network** | BoringSSL TLS ClientHello profiles, hyper h1 + forked `h2`, cookies, decompression, SOCKS5/HTTP proxies, `samurai fetch` | Done (Chrome) |
 | **M1b TCP Stack** | Windows / macOS / Linux SYN profiles, socket tuning, `samurai tcp-shim` (NFQUEUE: SYN, IP ID, retransmits) | Done (loopback) |
 | **M2 DOM + V8** | Arena DOM, `html5ever` sink, CSS selectors, embedded V8 158 + pointer compression + startup snapshot, Web APIs, event loop, `fetch`/XHR | Done (core) |
-| **M3 Layout + CDP** | CDP WebSocket server + `POST /render` (`samurai serve`), lazy CSS cascade, `taffy` layout, AX tree | In progress (`serve` done) |
-| **M4 Fingerprints** | Persona v2 + consistency rules, `navigator`/UA-CH, canvas (`tiny-skia`), WebGL, audio, fonts, Intl | Planned |
+| **M3 Layout + CDP** | Lazy CSS cascade (`lb-css`), on-demand `taffy` layout + font metrics (`lb-layout`), core CDP WebSocket + `POST /render` (`samurai serve`) | Core done (full Playwright CDP domains & AX tree remaining) |
+| **M4 Fingerprints** | Persona v2 + `R01–R10` consistency validator, `--persona PATH.json`, `navigator`/UA-CH, CPU Canvas 2D (`tiny-skia`), WebGL/WebGL2, `OfflineAudioContext`, font metrics, `screen`/`matchMedia`, `Intl`/timezone, WebRTC stub | Done (Chrome) |
 | **M4b Firefox Family** | SpiderMonkey (`mozjs`), Gecko IDL set, Firefox TLS/H2/header parity | Planned |
 | **M5 Behavior + SDK** | Human-like input (`lb-behavior`), Python Playwright SDK (`sdk/python`) | Planned |
 | **M6 Performance** | Reproducible `bench/` harness vs Lightpanda & Chromium, memory tuning | Planned |
@@ -136,23 +139,23 @@ sudo cargo test -p lb-net --test tcp_fingerprint -- --nocapture --test-threads=1
 ## Workspace Layout
 
 ```text
-bin/samurai/        CLI binary (`fetch`, `tcp-shim`, `serve` planned in M3)
+bin/samurai/        CLI binary (`fetch`, `serve`, `tcp-shim`)
 crates/
-  lb-persona/       Persona model, BrowserFamily, OsFamily, deterministic SFC32 PRNG
-  lb-net/           BoringSSL TLS, hyper h1, forked h2, cookies, decompression, TCP shaping
+  lb-persona/       Persona v2 schema, BrowserFamily, R01-R10 consistency validator, SFC32 PRNG
+  lb-net/           BoringSSL TLS, hyper h1, forked h2, cookies, decompression, SOCKS5/HTTP proxies, TCP shaping
   lb-fptest/        Test-only ClientHello/JA3/JA4/H2/SYN capture server (never shipped)
-  lb-js/            JsEngine trait boundary (V8 for chrome, SpiderMonkey for firefox)
-  lb-dom/           Arena DOM, html5ever tree sink, CSS selectors (M2)
-  lb-webapi/        Web APIs: fetch, XHR, timers, storage, device surfaces (M2+)
-  lb-webidl-gen/    WebIDL -> Rust codegen (M2)
-  lb-page/          Event loop, navigation, frames, workers (M2/M3)
-  lb-css/           Lazy CSS cascade (M3)
-  lb-layout/        On-demand taffy layout & font metrics (M3)
-  lb-paint/         CPU canvas rasterization (M4)
-  lb-cdp/           CDP WebSocket server (M3)
+  lb-js/            JsEngine trait boundary (V8 158 for chrome, SpiderMonkey stub for firefox)
+  lb-dom/           Arena DOM, html5ever tree sink, CSS selectors
+  lb-webapi/        Web APIs: DOM, fetch, XHR, timers, storage, Canvas 2D, WebGL, Web Audio, Intl, WebRTC
+  lb-webidl-gen/    WebIDL -> Rust codegen (planned)
+  lb-page/          Navigation, parallel `<script>` & dynamic chunk loader, HTML event loop
+  lb-css/           Lazy CSS stylesheet parser & cascade (`cssparser`)
+  lb-layout/        On-demand `taffy` layout & persona font metric tables
+  lb-paint/         Lazy CPU Canvas 2D rasterizer (`tiny-skia` + `png` + seeded `Sfc32`)
+  lb-cdp/           Core CDP WebSocket server + `POST /render` HTTP API
   lb-behavior/      Human input dynamics (M5)
 vendor/h2/          Minimally patched hyperium/h2 for H2 fingerprint control
-profiles/           TLS/H2 (`profiles/tls/`) and TCP (`profiles/tcp/`) JSON profiles
+profiles/           TLS/H2 (`profiles/tls/`), TCP (`profiles/tcp/`), and Persona v2 (`profiles/personas/`) JSON profiles
 docs/               Architecture, roadmap, TCP analysis, and ADRs
 ```
 

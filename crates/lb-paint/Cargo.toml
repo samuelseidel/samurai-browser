@@ -6,3 +6,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
+lb-persona = { path = "../lb-persona" }
+png = "0.18"
+tiny-skia = "0.12"

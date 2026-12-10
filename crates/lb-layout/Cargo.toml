@@ -6,3 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+lb-css = { path = "../lb-css" }
+lb-dom = { path = "../lb-dom" }
+lb-persona = { path = "../lb-persona" }
+taffy = "0.16"

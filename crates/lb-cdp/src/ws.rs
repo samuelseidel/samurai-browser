@@ -71,7 +71,12 @@ pub async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option
             let key = k.trim().to_owned();
             let val = v.trim().to_owned();
             if key.eq_ignore_ascii_case("content-length") {
-                content_len = val.parse().unwrap_or(0);
+                content_len = val.parse().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid Content-Length header: {val:?}"),
+                    )
+                })?;
             }
             headers.push((key, val));
         }
@@ -87,7 +92,13 @@ pub async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option
     while body.len() < content_len {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated HTTP request body: got {} of {content_len} bytes",
+                    body.len()
+                ),
+            ));
         }
         body.extend_from_slice(&tmp[..n]);
     }
@@ -131,18 +142,31 @@ pub async fn accept_websocket(stream: &mut TcpStream, key: &str) -> std::io::Res
     stream.flush().await
 }
 
-/// Read the next WebSocket text message (handles Ping/Pong/Close frames).
+/// Read the next WebSocket text message (handles fragmented RFC 6455 frames,
+/// client masking enforcement, and interleaved Ping/Pong/Close control frames).
 pub async fn read_ws_text(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+    const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+    let mut assembled: Option<Vec<u8>> = None;
+
     loop {
         let mut head = [0u8; 2];
         if let Err(e) = stream.read_exact(&mut head).await {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof && assembled.is_none() {
                 return Ok(None);
             }
             return Err(e);
         }
+        let fin = (head[0] & 0x80) != 0;
         let opcode = head[0] & 0x0f;
         let masked = (head[1] & 0x80) != 0;
+        if !masked {
+            // RFC 6455 Section 5.1: all frames sent from client to server MUST be masked.
+            let _ = write_ws_frame(stream, 0x08, &1002u16.to_be_bytes()).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unmasked client WebSocket frame",
+            ));
+        }
         let mut len = u64::from(head[1] & 0x7f);
         if len == 126 {
             let mut ext = [0u8; 2];
@@ -153,33 +177,63 @@ pub async fn read_ws_text(stream: &mut TcpStream) -> std::io::Result<Option<Stri
             stream.read_exact(&mut ext).await?;
             len = u64::from_be_bytes(ext);
         }
-        if len > 16 * 1024 * 1024 {
+        if len > MAX_MESSAGE_BYTES as u64 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "WebSocket frame too large",
             ));
         }
         let mut mask = [0u8; 4];
-        if masked {
-            stream.read_exact(&mut mask).await?;
-        }
+        stream.read_exact(&mut mask).await?;
         let mut payload = vec![0u8; len as usize];
         stream.read_exact(&mut payload).await?;
-        if masked {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i % 4];
-            }
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
         }
         match opcode {
-            0x01 => return Ok(Some(String::from_utf8_lossy(&payload).into_owned())),
+            // Text frame (may be initial fragment if !fin)
+            0x01 => {
+                if assembled.is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected new text frame before fragmented message finished",
+                    ));
+                }
+                if fin {
+                    return Ok(Some(String::from_utf8_lossy(&payload).into_owned()));
+                }
+                assembled = Some(payload);
+            }
+            // Continuation frame
+            0x00 => {
+                let Some(buf) = assembled.as_mut() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected WebSocket continuation frame",
+                    ));
+                };
+                if buf.len() + payload.len() > MAX_MESSAGE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "reassembled WebSocket message too large",
+                    ));
+                }
+                buf.extend_from_slice(&payload);
+                if fin {
+                    let full = assembled.take().unwrap_or_default();
+                    return Ok(Some(String::from_utf8_lossy(&full).into_owned()));
+                }
+            }
+            // Close control frame
             0x08 => {
                 let _ = write_ws_frame(stream, 0x08, &[]).await;
                 return Ok(None);
             }
+            // Ping -> Pong (allowed interleaved inside fragmented messages)
             0x09 => {
-                // Ping -> Pong
                 write_ws_frame(stream, 0x0a, &payload).await?;
             }
+            // Pong
             0x0a => {}
             _ => {}
         }
@@ -323,5 +377,83 @@ mod tests {
             ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    fn masked_client_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut out = Vec::new();
+        out.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
+        out.push(0x80 | (payload.len() as u8));
+        out.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i % 4]);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn fragmented_ws_text_with_interleaved_ping_reassembles() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&masked_client_frame(false, 0x01, b"hello "))
+                .await
+                .unwrap();
+            s.write_all(&masked_client_frame(true, 0x09, b"hi"))
+                .await
+                .unwrap();
+            s.write_all(&masked_client_frame(true, 0x00, b"samurai"))
+                .await
+                .unwrap();
+            let mut pong = [0u8; 4];
+            s.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong[0], 0x8a);
+            assert_eq!(&pong[2..4], b"hi");
+        });
+        let (mut srv, _) = listener.accept().await.unwrap();
+        let msg = read_ws_text(&mut srv).await.unwrap();
+        assert_eq!(msg.as_deref(), Some("hello samurai"));
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unmasked_client_frame_is_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            // FIN=1, text=0x01, MASK=0, len=2, payload="hi"
+            s.write_all(&[0x81, 0x02, b'h', b'i']).await.unwrap();
+        });
+        let (mut srv, _) = listener.accept().await.unwrap();
+        let err = read_ws_text(&mut srv).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn invalid_content_length_and_truncated_body_are_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"POST /render HTTP/1.1\r\nContent-Length: nope\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let (mut srv, _) = listener.accept().await.unwrap();
+        let err = read_http_request(&mut srv).await.err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"POST /render HTTP/1.1\r\nContent-Length: 20\r\n\r\nabc")
+                .await
+                .unwrap();
+        });
+        let (mut srv2, _) = listener.accept().await.unwrap();
+        let err2 = read_http_request(&mut srv2).await.err().unwrap();
+        assert_eq!(err2.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

@@ -20,6 +20,7 @@ lb-js = { path = "../../crates/lb-js", default-features = false }
 lb-net = { path = "../../crates/lb-net" }
 lb-page = { path = "../../crates/lb-page", default-features = false }
 lb-persona = { path = "../../crates/lb-persona" }
+lb-webapi = { path = "../../crates/lb-webapi" }
 # Signal handling for `tcp-shim` (Linux only).
 libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

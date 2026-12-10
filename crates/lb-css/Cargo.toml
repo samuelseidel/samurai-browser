@@ -6,3 +6,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
+cssparser = "0.38"
+lb-dom = { path = "../lb-dom" }

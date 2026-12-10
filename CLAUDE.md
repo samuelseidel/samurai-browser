@@ -7,9 +7,13 @@ It is driven over CDP, so stock Playwright `connectOverCDP` works. It presents
 either a Chrome or Firefox persona.
 
 `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` are the source of truth. Read them
-first and do not contradict them. Current state: M1 (network) and M1b (TCP
-stack) are done for Chrome; Firefox TLS gaps are listed in ADR 0003. Crates
-from M2 on are still empty skeletons.
+first and do not contradict them. Current state: M1 (network), M1b (TCP stack),
+M2 core (DOM + embedded V8 + Web APIs + event loop), M3 core (lazy CSS cascade,
+on-demand `taffy` layout, core CDP WebSocket + `POST /render`), and M4 Chrome
+device fingerprints (Persona v2 + `R01–R10` validation, CPU Canvas 2D, WebGL,
+`OfflineAudioContext`, font metrics, `screen`/`matchMedia`/`Intl`/WebRTC) are
+implemented and verified on loopback. Remaining milestones: full Playwright CDP
+domain parity, M4b (Firefox SpiderMonkey + TLS gaps in ADR 0003), M5, and M6.
 
 ## Testing etiquette
 - Point automated tests only at local loopback servers (`127.0.0.1`) and
@@ -21,18 +25,18 @@ Internal workspace library crates use the compact `lb-*` prefix.
 
 | Crate | Role | State |
 |---|---|---|
-| `lb-persona` | Persona model, `BrowserFamily`, consistency rules, `sfc32` | `sfc32` + M1 fields done |
+| `lb-persona` | Persona v2 JSON schema, `BrowserFamily`, `R01–R10` consistency validator, `sfc32` | M4 done |
 | `lb-js` | `JsEngine` trait; V8 158 (`chrome`, ptrcomp + snapshots) or SpiderMonkey (`firefox` stub) | M2 done (Chrome) |
 | `lb-net` | BoringSSL, hyper h1, forked h2 (`vendor/h2`), cookies, decoding, SOCKS5/HTTP proxies, `fetch`, `tcpfp` | M1, M1b, proxies done |
 | `lb-fptest` | Test support only, never shipped: ClientHello parser, JA3/JA4, Akamai H2, loopback capture server, profile builder, TCP SYN capture and JA4T | M1, M1b done |
 | `lb-dom` | Arena DOM, `html5ever` sink, CSS selectors, HTML5/text serializer | M2 done |
 | `lb-webidl-gen` | WebIDL to Rust codegen (build time) | M2/M4 |
-| `lb-webapi` | DOM bindings, `fetch`, XHR, timers, storage, `URL`, `navigator`, `crypto`, `console` | M2 done |
-| `lb-css` | Lazy cascade | M3 |
-| `lb-layout` | taffy layout on demand, font metrics | M3 |
-| `lb-paint` | tiny-skia canvas | M4 |
-| `lb-page` | Navigation, `<script>` & dynamic chunk loader, HTML event loop | M2 done |
-| `lb-cdp` | CDP WebSocket server + `POST /render` HTTP API | M3 core done |
+| `lb-webapi` | DOM bindings, `fetch`, XHR, timers, storage, `URL`, `navigator`/UA-CH, Canvas 2D, WebGL, `OfflineAudioContext`, `screen`/`matchMedia`/`Intl`/WebRTC | M2 + M4 done |
+| `lb-css` | Lazy CSS stylesheet parser and cascade (`cssparser`) | M3/M4 done |
+| `lb-layout` | On-demand `taffy` layout + persona font metric tables | M3/M4 done |
+| `lb-paint` | Lazy CPU Canvas 2D (`tiny-skia` + `png` + seeded `Sfc32` readback) | M4 done |
+| `lb-page` | Navigation, parallel `<script>` & dynamic chunk loader, HTML event loop | M2 + M4 done |
+| `lb-cdp` | Core CDP WebSocket server (`Browser`, `Target`, `Page`, `Runtime`, `DOM`) + `POST /render` HTTP API | M3 core done |
 | `lb-behavior` | Human input simulation | M5 |
 | `bin/samurai` | CLI; picks family by feature; `fetch`, `serve`, `tcp-shim` | `fetch`, `serve`, `tcp-shim` done |
 

@@ -16,6 +16,7 @@ use lb_dom::NodeId;
 use lb_js::JsValue;
 use lb_net::ClientHelloProfile;
 use lb_net::fetch::NetContext;
+use lb_net::tcpfp::TcpProfile;
 use lb_page::{Page, PageOptions};
 use lb_persona::Persona;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     pub persona: Arc<Persona>,
     pub tls_profile: Arc<ClientHelloProfile>,
+    pub tcp_profile: Option<Arc<TcpProfile>>,
     pub default_proxy: Option<Url>,
     pub danger_accept_invalid_certs: bool,
     pub max_concurrency: usize,
@@ -233,6 +235,11 @@ async fn run_render_on_worker(
             } else if let Some(p) = &cfg.default_proxy {
                 net = net.with_proxy(p).map_err(|e| e.to_string())?;
             }
+            if let Some(tcp) = &cfg.tcp_profile {
+                net = net
+                    .with_tcp_profile(Arc::clone(tcp))
+                    .map_err(|e| e.to_string())?;
+            }
 
             let opts = PageOptions {
                 execute_scripts: req.js,
@@ -311,14 +318,22 @@ async fn handle_cdp_ws(mut stream: TcpStream, cfg: Arc<ServerConfig>) -> std::io
         };
         net.danger_accept_invalid_certs = cfg.danger_accept_invalid_certs;
         if let Some(p) = &cfg.default_proxy {
-            let _ = net.with_proxy(p);
-            net = NetContext::new(Arc::clone(&cfg.persona), Arc::clone(&cfg.tls_profile))
-                .and_then(|n| n.with_proxy(p))
-                .unwrap_or_else(|_| {
-                    NetContext::new(Arc::clone(&cfg.persona), Arc::clone(&cfg.tls_profile))
-                        .expect("valid profile")
-                });
-            net.danger_accept_invalid_certs = cfg.danger_accept_invalid_certs;
+            match net.with_proxy(p) {
+                Ok(n) => net = n,
+                Err(e) => {
+                    tracing::warn!(error = %e, "CDP session proxy setup failed");
+                    return;
+                }
+            }
+        }
+        if let Some(tcp) = &cfg.tcp_profile {
+            match net.with_tcp_profile(Arc::clone(tcp)) {
+                Ok(n) => net = n,
+                Err(e) => {
+                    tracing::warn!(error = %e, "CDP session tcp-profile setup failed");
+                    return;
+                }
+            }
         }
         let mut page = Page::blank();
         rt.block_on(async move {
@@ -559,6 +574,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().unwrap(),
             persona: Arc::new(Persona::default_chrome()),
             tls_profile: Arc::new(profile),
+            tcp_profile: None,
             default_proxy: None,
             danger_accept_invalid_certs: true,
             max_concurrency: 4,

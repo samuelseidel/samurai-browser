@@ -32,8 +32,8 @@ FETCH OPTIONS:
   --wait-ms N            extra milliseconds to pump the event loop after load (default: 0)
   --timeout-ms N         max event loop time in milliseconds (default: 10000)
   --proxy URL            route via proxy (socks5://, socks5h://, or http://)
-  --persona NAME         chrome | firefox (default: the compiled family)
-                         PATH.json personas are not supported yet (M4)
+  --persona NAME|PATH    chrome | firefox | PATH.json (default: compiled family;
+                         JSON files are validated against persona rules R01-R10)
   --profiles-dir DIR     TLS profiles (default: nearest profiles/tls above
                          the current directory or the executable)
   --tcp-profile NAME     shape the TCP SYN like a Windows, macOS or Linux host:
@@ -48,8 +48,9 @@ SERVE OPTIONS:
   --port N               listen port for CDP WebSocket & POST /render (default: 9222)
   --concurrency N        max concurrent V8 render workers (default: 8)
   --proxy URL            default outbound proxy (socks5://, socks5h://, or http://)
-  --persona NAME         chrome | firefox (default: the compiled family)
+  --persona NAME|PATH    chrome | firefox | PATH.json (default: compiled family)
   --profiles-dir DIR     TLS profiles directory
+  --tcp-profile NAME     shape TCP SYN for all server requests (persona | off | id)
   --insecure             accept invalid certificates
 
 TCP-SHIM OPTIONS:
@@ -95,6 +96,7 @@ struct ServeArgs {
     proxy: Option<String>,
     persona: Option<String>,
     profiles_dir: Option<PathBuf>,
+    tcp_profile: Option<String>,
     insecure: bool,
 }
 
@@ -174,6 +176,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
         proxy: None,
         persona: None,
         profiles_dir: None,
+        tcp_profile: None,
         insecure: false,
     };
     let mut it = args.iter();
@@ -203,6 +206,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             "--proxy" => out.proxy = Some(value("--proxy")?),
             "--persona" => out.persona = Some(value("--persona")?),
             "--profiles-dir" => out.profiles_dir = Some(PathBuf::from(value("--profiles-dir")?)),
+            "--tcp-profile" => out.tcp_profile = Some(value("--tcp-profile")?),
             "--insecure" => out.insecure = true,
             other => return Err(format!("unknown option: {other}")),
         }
@@ -210,16 +214,25 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
     Ok(out)
 }
 
-/// Pick the persona. Named personas must match the compiled engine family.
+/// Pick and validate the persona. Named personas or `PATH.json` files must
+/// match the compiled engine family and pass consistency rules `R01–R10`.
 fn select_persona(name: Option<&str>) -> Result<Persona, String> {
     let compiled = lb_js::COMPILED_FAMILY;
     let persona = match name {
         Some("chrome") => Persona::default_chrome(),
         Some("firefox") => Persona::default_firefox(),
         Some(path) => {
-            return Err(format!(
-                "persona files are not supported yet (M4): {path:?}; use chrome or firefox"
-            ));
+            let p = Persona::load(Path::new(path))
+                .map_err(|e| format!("loading persona {path:?}: {e}"))?;
+            if let Err(errs) = p.validate() {
+                let joined = errs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!("invalid persona {path:?}: {joined}"));
+            }
+            p
         }
         None => match compiled {
             Some(lb_persona::BrowserFamily::Firefox) => Persona::default_firefox(),
@@ -275,6 +288,26 @@ fn load_tls_profile(
         .map_err(|e| format!("loading {}: {e}", profile_path.display()))
 }
 
+fn load_tcp_profile(
+    persona: &Persona,
+    tcp_profile: Option<&str>,
+    profiles_dir: Option<&PathBuf>,
+) -> Result<Option<Arc<lb_net::tcpfp::TcpProfile>>, String> {
+    let tcp_id = match tcp_profile {
+        None | Some("off") => return Ok(None),
+        Some("persona") => persona.tcp_profile_id.clone(),
+        Some(id) => id.to_owned(),
+    };
+    let tcp_dir = profiles_dir
+        .and_then(|d| d.parent().map(|p| p.join("tcp")))
+        .or_else(|| find_profiles_dir("tcp"))
+        .ok_or("no profiles/tcp directory found; pass --profiles-dir")?;
+    let path = tcp_dir.join(format!("{tcp_id}.json"));
+    let tcp = lb_net::tcpfp::TcpProfile::load(&path)
+        .map_err(|e| format!("loading {}: {e}", path.display()))?;
+    Ok(Some(Arc::new(tcp)))
+}
+
 fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
     let persona = Arc::new(select_persona(args.persona.as_deref())?);
     let url = url::Url::parse(&args.url).map_err(|e| format!("invalid url {:?}: {e}", args.url))?;
@@ -290,24 +323,12 @@ fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
         ctx = ctx.with_proxy(&proxy_url).map_err(|e| e.to_string())?;
     }
 
-    let tcp_id = match args.tcp_profile.as_deref() {
-        None | Some("off") => None,
-        Some("persona") => Some(persona.tcp_profile_id.clone()),
-        Some(id) => Some(id.to_owned()),
-    };
-    if let Some(id) = tcp_id {
-        let tcp_dir = args
-            .profiles_dir
-            .as_ref()
-            .and_then(|d| d.parent().map(|p| p.join("tcp")))
-            .or_else(|| find_profiles_dir("tcp"))
-            .ok_or("no profiles/tcp directory found; pass --profiles-dir")?;
-        let path = tcp_dir.join(format!("{id}.json"));
-        let tcp = lb_net::tcpfp::TcpProfile::load(&path)
-            .map_err(|e| format!("loading {}: {e}", path.display()))?;
-        ctx = ctx
-            .with_tcp_profile(Arc::new(tcp))
-            .map_err(|e| e.to_string())?;
+    if let Some(tcp) = load_tcp_profile(
+        &persona,
+        args.tcp_profile.as_deref(),
+        args.profiles_dir.as_ref(),
+    )? {
+        ctx = ctx.with_tcp_profile(tcp).map_err(|e| e.to_string())?;
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -443,6 +464,11 @@ fn emit_raw_response(args: &FetchArgs, resp: &lb_net::Response) -> Result<i32, S
 fn run_serve(args: &ServeArgs) -> Result<(), String> {
     let persona = Arc::new(select_persona(args.persona.as_deref())?);
     let profile = Arc::new(load_tls_profile(&persona, args.profiles_dir.as_ref())?);
+    let tcp_profile = load_tcp_profile(
+        &persona,
+        args.tcp_profile.as_deref(),
+        args.profiles_dir.as_ref(),
+    )?;
     let bind: SocketAddr = format!("{}:{}", args.host, args.port)
         .parse()
         .map_err(|e| format!("invalid bind address {}:{}: {e}", args.host, args.port))?;
@@ -453,7 +479,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), String> {
 
     // Warm the V8 startup snapshot up front so the very first request is fast.
     if lb_js::HAS_JS_ENGINE {
-        let _ = lb_webapi_warm();
+        lb_webapi_warm()?;
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -466,6 +492,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), String> {
             bind,
             persona,
             tls_profile: profile,
+            tcp_profile,
             default_proxy,
             danger_accept_invalid_certs: args.insecure,
             max_concurrency: args.concurrency,
@@ -482,8 +509,9 @@ fn run_serve(args: &ServeArgs) -> Result<(), String> {
 }
 
 fn lb_webapi_warm() -> Result<(), String> {
-    // Snapshot warms automatically on first `lb_page::navigate`.
-    Ok(())
+    lb_webapi::runtime_snapshot()
+        .map(|_| ())
+        .map_err(|e| format!("warming V8 runtime snapshot: {e}"))
 }
 
 fn main() -> ExitCode {
@@ -676,17 +704,39 @@ mod tests {
             "16",
             "--proxy",
             "socks5h://tor:9050",
+            "--tcp-profile",
+            "persona",
         ])
         .unwrap();
         assert_eq!(s.host, "0.0.0.0");
         assert_eq!(s.port, 9223);
         assert_eq!(s.concurrency, 16);
         assert_eq!(s.proxy.as_deref(), Some("socks5h://tor:9050"));
+        assert_eq!(s.tcp_profile.as_deref(), Some("persona"));
     }
 
     #[test]
-    fn persona_files_and_wrong_family_are_refused() {
-        assert!(select_persona(Some("p.json")).unwrap_err().contains("M4"));
+    fn persona_files_validate_and_wrong_family_is_refused() {
+        assert!(select_persona(Some("nonexistent_persona.json")).is_err());
+        let sample = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../profiles/personas/chrome_153_win10.json"
+        );
+        match lb_js::COMPILED_FAMILY {
+            Some(lb_persona::BrowserFamily::Chrome) => {
+                let p = select_persona(Some(sample)).unwrap();
+                assert_eq!(p.family, lb_persona::BrowserFamily::Chrome);
+                assert_eq!(p.hardware.gpu_vendor, "Google Inc. (NVIDIA)");
+            }
+            Some(lb_persona::BrowserFamily::Firefox) => {
+                assert!(
+                    select_persona(Some(sample))
+                        .unwrap_err()
+                        .contains("does not match")
+                );
+            }
+            None => {}
+        }
         let other = match lb_js::COMPILED_FAMILY {
             Some(lb_persona::BrowserFamily::Chrome) => "firefox",
             _ => "chrome",

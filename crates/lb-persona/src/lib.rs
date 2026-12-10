@@ -1,42 +1,275 @@
-//! Persona model shared by every layer: browser family, validation and
-//! deterministic fingerprint noise.
-//!
-//! The full persona schema (`profiles/schemas/persona_v2.schema.json`) and
-//! consistency rules arrive in M4.
+//! Persona model shared by every layer: browser family, Persona v2 JSON schema,
+//! consistency rules, and deterministic SFC32 fingerprint noise.
 
 pub mod sfc32;
+pub mod validate;
 
-/// The persona a browsing context presents. M1 carries only what the network
-/// layer needs; the full schema (`profiles/schemas/persona_v2.schema.json`)
-/// arrives in M4 and is validated by the vendored consistency rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+pub use validate::ConsistencyError;
+
+/// Display & viewport geometry reported by `window.screen`, `window.inner*`,
+/// `devicePixelRatio`, and CSS media queries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenConfig {
+    pub width: u32,
+    pub height: u32,
+    pub avail_width: u32,
+    pub avail_height: u32,
+    pub inner_width: u32,
+    pub inner_height: u32,
+    pub color_depth: u8,
+    pub device_pixel_ratio: f64,
+}
+
+impl Default for ScreenConfig {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            avail_width: 1920,
+            avail_height: 1040,
+            inner_width: 1920,
+            inner_height: 1040,
+            color_depth: 24,
+            device_pixel_ratio: 1.0,
+        }
+    }
+}
+
+/// Hardware & WebGL capability profile reported by `navigator.*` and
+/// `WebGLRenderingContext` / `WebGL2RenderingContext`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareConfig {
+    pub platform: String,
+    pub concurrency: u32,
+    pub device_memory: u32,
+    pub max_touch_points: u32,
+    pub gpu_vendor: String,
+    pub gpu_renderer: String,
+    pub webgl_max_texture_size: u32,
+    pub webgl_max_viewport_dims: [u32; 2],
+    pub webgl_extensions: Vec<String>,
+}
+
+impl HardwareConfig {
+    pub fn default_win10_chrome() -> Self {
+        Self {
+            platform: "Win32".into(),
+            concurrency: 8,
+            device_memory: 8,
+            max_touch_points: 0,
+            gpu_vendor: "Google Inc. (NVIDIA)".into(),
+            gpu_renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+                .into(),
+            webgl_max_texture_size: 16384,
+            webgl_max_viewport_dims: [32767, 32767],
+            webgl_extensions: default_chrome_webgl_extensions(),
+        }
+    }
+
+    pub fn default_win10_firefox() -> Self {
+        Self {
+            platform: "Win32".into(),
+            concurrency: 8,
+            device_memory: 8,
+            max_touch_points: 0,
+            gpu_vendor: "Mozilla".into(),
+            gpu_renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0)".into(),
+            webgl_max_texture_size: 16384,
+            webgl_max_viewport_dims: [32767, 32767],
+            webgl_extensions: default_firefox_webgl_extensions(),
+        }
+    }
+}
+
+fn default_chrome_webgl_extensions() -> Vec<String> {
+    [
+        "ANGLE_instanced_arrays",
+        "EXT_blend_minmax",
+        "EXT_color_buffer_half_float",
+        "EXT_float_blend",
+        "EXT_frag_depth",
+        "EXT_shader_texture_lod",
+        "EXT_texture_compression_bptc",
+        "EXT_texture_compression_rgtc",
+        "EXT_texture_filter_anisotropic",
+        "OES_element_index_uint",
+        "OES_fbo_render_mipmap",
+        "OES_standard_derivatives",
+        "OES_texture_float",
+        "OES_texture_float_linear",
+        "OES_texture_half_float",
+        "OES_texture_half_float_linear",
+        "OES_vertex_array_object",
+        "WEBGL_color_buffer_float",
+        "WEBGL_compressed_texture_s3tc",
+        "WEBGL_compressed_texture_s3tc_srgb",
+        "WEBGL_debug_renderer_info",
+        "WEBGL_debug_shaders",
+        "WEBGL_depth_texture",
+        "WEBGL_draw_buffers",
+        "WEBGL_lose_context",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn default_firefox_webgl_extensions() -> Vec<String> {
+    [
+        "ANGLE_instanced_arrays",
+        "EXT_blend_minmax",
+        "EXT_color_buffer_half_float",
+        "EXT_float_blend",
+        "EXT_frag_depth",
+        "EXT_shader_texture_lod",
+        "EXT_texture_filter_anisotropic",
+        "OES_element_index_uint",
+        "OES_standard_derivatives",
+        "OES_texture_float",
+        "OES_texture_float_linear",
+        "OES_texture_half_float",
+        "OES_texture_half_float_linear",
+        "OES_vertex_array_object",
+        "WEBGL_color_buffer_float",
+        "WEBGL_compressed_texture_s3tc",
+        "WEBGL_debug_renderer_info",
+        "WEBGL_depth_texture",
+        "WEBGL_draw_buffers",
+        "WEBGL_lose_context",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Locale & timezone profile reported by `navigator.language(s)` and `Intl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocaleConfig {
+    pub language: String,
+    pub languages: Vec<String>,
+    /// IANA timezone identifier (e.g. `America/New_York`, `Europe/Prague`, `UTC`).
+    pub timezone: String,
+    /// Fixed UTC offset in minutes (same sign convention as `Date.prototype.getTimezoneOffset`,
+    /// e.g. `0` for UTC, `300` for UTC-5, `-60` for UTC+1).
+    pub timezone_offset_minutes: i32,
+}
+
+impl Default for LocaleConfig {
+    fn default() -> Self {
+        Self {
+            language: "en-US".into(),
+            languages: vec!["en-US".into(), "en".into()],
+            timezone: "America/New_York".into(),
+            timezone_offset_minutes: 300,
+        }
+    }
+}
+
+/// Deterministic 16-byte seeds driving `Sfc32` for reproducible per-persona
+/// Canvas 2D, WebGL, and OfflineAudioContext outputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonaSeeds {
+    pub canvas: [u8; 16],
+    pub webgl: [u8; 16],
+    pub audio: [u8; 16],
+}
+
+impl Default for PersonaSeeds {
+    fn default() -> Self {
+        Self {
+            canvas: [
+                0x53, 0x61, 0x6d, 0x75, 0x72, 0x61, 0x69, 0x43, 0x61, 0x6e, 0x76, 0x61, 0x73, 0x30,
+                0x31, 0x21,
+            ],
+            webgl: [
+                0x53, 0x61, 0x6d, 0x75, 0x72, 0x61, 0x69, 0x57, 0x65, 0x62, 0x47, 0x4c, 0x30, 0x32,
+                0x21, 0x21,
+            ],
+            audio: [
+                0x53, 0x61, 0x6d, 0x75, 0x72, 0x61, 0x69, 0x41, 0x75, 0x64, 0x69, 0x6f, 0x30, 0x33,
+                0x21, 0x21,
+            ],
+        }
+    }
+}
+
+fn default_win10_fonts() -> Vec<String> {
+    [
+        "Arial",
+        "Calibri",
+        "Cambria",
+        "Consolas",
+        "Courier New",
+        "Georgia",
+        "Segoe UI",
+        "Tahoma",
+        "Times New Roman",
+        "Trebuchet MS",
+        "Verdana",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// The complete persona a browsing context presents across TCP, TLS, HTTP/2,
+/// JavaScript, Canvas 2D, WebGL, Web Audio, layout/fonts, and `Intl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Persona {
+    #[serde(default = "default_firefox_family")]
     pub family: BrowserFamily,
     /// Full `User-Agent` string.
     pub user_agent: String,
     /// `Accept-Language` value, e.g. `en-US,en;q=0.9`.
     pub accept_language: String,
-    /// Chrome only: `sec-ch-ua` value, e.g. `"Chromium";v="131", ...`.
+    /// Chrome only: `sec-ch-ua` value, e.g. `"Chromium";v="153", ...`.
+    #[serde(default)]
     pub sec_ch_ua: Option<String>,
     /// Chrome only: `sec-ch-ua-platform` value without quotes, e.g. `Windows`.
+    #[serde(default)]
     pub sec_ch_ua_platform: Option<String>,
     /// Chrome only: `sec-ch-ua-mobile` (`?0` / `?1`).
+    #[serde(default)]
     pub sec_ch_ua_mobile: Option<String>,
     /// `profile_id` of the TLS/H2 profile in `profiles/tls/`.
     pub tls_profile_id: String,
     /// `profile_id` of the TCP/IP SYN profile in `profiles/tcp/`. Its OS must
     /// match the platform in `user_agent` (see [`Persona::ua_os`]).
+    #[serde(default = "default_tcp_profile")]
     pub tcp_profile_id: String,
+    /// Screen & viewport geometry (M4).
+    #[serde(default)]
+    pub screen: ScreenConfig,
+    /// Hardware & WebGL profile (M4).
+    #[serde(default = "HardwareConfig::default_win10_chrome")]
+    pub hardware: HardwareConfig,
+    /// Locale & timezone profile (M4).
+    #[serde(default)]
+    pub locale: LocaleConfig,
+    /// Deterministic SFC32 seeds for Canvas / WebGL / Audio (M4).
+    #[serde(default)]
+    pub seeds: PersonaSeeds,
+    /// Installed font families exposed to CSS & text measurement (M4).
+    #[serde(default = "default_win10_fonts")]
+    pub fonts: Vec<String>,
+}
+
+fn default_firefox_family() -> BrowserFamily {
+    // Persona v1 files omit `family` and load as Firefox (ADR 0006).
+    BrowserFamily::Firefox
+}
+
+fn default_tcp_profile() -> String {
+    "windows_65535".into()
 }
 
 impl Persona {
     /// Built-in Chrome 153 on Windows 10 persona, used when none is given.
-    ///
-    /// TLS/H2 come from `chrome_153_linux`, captured from Chromium
-    /// 153.0.8010.12 with lb-fptest; Chrome's ClientHello and H2 preface do
-    /// not depend on the OS. The `sec-ch-ua` GREASE brand and brand order
-    /// follow Chromium's per-major-version rule (for 153: `Not_A Brand`, v=8,
-    /// order brand, GREASE, Chromium).
     pub fn default_chrome() -> Self {
         Self {
             family: BrowserFamily::Chrome,
@@ -51,6 +284,11 @@ impl Persona {
             sec_ch_ua_mobile: Some("?0".into()),
             tls_profile_id: "chrome_153_linux".into(),
             tcp_profile_id: "windows_65535".into(),
+            screen: ScreenConfig::default(),
+            hardware: HardwareConfig::default_win10_chrome(),
+            locale: LocaleConfig::default(),
+            seeds: PersonaSeeds::default(),
+            fonts: default_win10_fonts(),
         }
     }
 
@@ -68,7 +306,40 @@ Firefox/128.0"
             sec_ch_ua_mobile: None,
             tls_profile_id: "firefox_128_win10".into(),
             tcp_profile_id: "windows_65535".into(),
+            screen: ScreenConfig::default(),
+            hardware: HardwareConfig::default_win10_firefox(),
+            locale: LocaleConfig::default(),
+            seeds: PersonaSeeds::default(),
+            fonts: default_win10_fonts(),
         }
+    }
+
+    /// Parse a Persona v2 (or v1) JSON string and run consistency validation.
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let persona: Self =
+            serde_json::from_str(raw).map_err(|e| format!("invalid persona JSON: {e}"))?;
+        persona.validate().map_err(|errs| {
+            let joined = errs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("inconsistent persona: {joined}")
+        })?;
+        Ok(persona)
+    }
+
+    /// Load and validate a Persona JSON file from disk.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading persona {}: {e}", path.display()))?;
+        Self::from_json_str(&raw)
+    }
+
+    /// Validate all consistency rules (R01–R10).
+    pub fn validate(&self) -> Result<(), Vec<ConsistencyError>> {
+        validate::validate(self)
     }
 
     /// The operating system the `user_agent` claims, or `None` if the string
@@ -91,7 +362,8 @@ Firefox/128.0"
 
 /// The desktop operating system a persona claims. Picks the TCP/IP stack
 /// behaviour on the wire (`profiles/tcp/`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OsFamily {
     Windows,
     Macos,
@@ -127,12 +399,10 @@ impl FromStr for OsFamily {
     }
 }
 
-use std::fmt;
-use std::str::FromStr;
-
 /// The real browser a persona claims to be. Each family builds its own
 /// binary with the matching JS engine, IDL set and network fingerprint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BrowserFamily {
     /// V8, Chromium IDL, BoringSSL Chrome ClientHello, Chrome H2 settings.
     Chrome,
@@ -181,6 +451,44 @@ impl FromStr for BrowserFamily {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_personas_pass_all_consistency_rules() {
+        assert_eq!(Persona::default_chrome().validate(), Ok(()));
+        assert_eq!(Persona::default_firefox().validate(), Ok(()));
+    }
+
+    #[test]
+    fn persona_v2_json_round_trip() {
+        let p = Persona::default_chrome();
+        let json = serde_json::to_string_pretty(&p).unwrap();
+        let parsed = Persona::from_json_str(&json).unwrap();
+        assert_eq!(parsed, p);
+    }
+
+    #[test]
+    fn persona_v1_without_family_loads_as_firefox() {
+        let v1 = r#"{
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+            "accept_language": "en-US,en;q=0.5",
+            "tls_profile_id": "firefox_128_win10"
+        }"#;
+        let p = Persona::from_json_str(v1).unwrap();
+        assert_eq!(p.family, BrowserFamily::Firefox);
+    }
+
+    #[test]
+    fn validator_catches_cross_layer_contradictions() {
+        let mut bad = Persona::default_chrome();
+        bad.tcp_profile_id = "linux_6".into();
+        bad.hardware.gpu_renderer = "Apple M2 Pro".into();
+        bad.screen.avail_height = bad.screen.height + 50;
+        let errs = bad.validate().unwrap_err();
+        let rules: Vec<&str> = errs.iter().map(|e| e.rule).collect();
+        assert!(rules.contains(&"R04"));
+        assert!(rules.contains(&"R05"));
+        assert!(rules.contains(&"R06"));
+    }
 
     #[test]
     fn family_round_trip() {

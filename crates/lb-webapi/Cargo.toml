@@ -6,8 +6,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+lb-css = { path = "../lb-css" }
 lb-dom = { path = "../lb-dom" }
 lb-js = { path = "../lb-js", default-features = false }
+lb-layout = { path = "../lb-layout" }
+lb-paint = { path = "../lb-paint" }
 lb-persona = { path = "../lb-persona" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

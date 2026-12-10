@@ -892,18 +892,25 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     insertAdjacentText(pos, text) {
       this.insertAdjacentElement(pos, document.createTextNode(String(text)));
     }
-    getBoundingClientRect() { return new DOMRect(0, 0, 0, 0); }
-    getClientRects() { return []; }
+    getBoundingClientRect() {
+      const r = call("layout.rect", { id: this._id });
+      return r ? new DOMRect(r.x, r.y, r.width, r.height) : new DOMRect(0, 0, 0, 0);
+    }
+    getClientRects() {
+      const r = this.getBoundingClientRect();
+      return r.width > 0 || r.height > 0 ? [r] : [];
+    }
     scrollIntoView() {}
     attachShadow() { return new DocumentFragment(); }
-    get clientWidth() { return 0; }
-    get clientHeight() { return 0; }
-    get offsetWidth() { return 0; }
-    get offsetHeight() { return 0; }
-    get offsetTop() { return 0; }
-    get offsetLeft() { return 0; }
-    get scrollWidth() { return 0; }
-    get scrollHeight() { return 0; }
+    get clientWidth() { return Math.round(this.getBoundingClientRect().width); }
+    get clientHeight() { return Math.round(this.getBoundingClientRect().height); }
+    get offsetWidth() { return Math.round(this.getBoundingClientRect().width); }
+    get offsetHeight() { return Math.round(this.getBoundingClientRect().height); }
+    get offsetTop() { return Math.round(this.getBoundingClientRect().y); }
+    get offsetLeft() { return Math.round(this.getBoundingClientRect().x); }
+    get offsetParent() { return this.parentElement; }
+    get scrollWidth() { return this.clientWidth; }
+    get scrollHeight() { return this.clientHeight; }
     get scrollTop() { return 0; }
     set scrollTop(_v) {}
     get scrollLeft() { return 0; }
@@ -1036,13 +1043,387 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     get contentWindow() { return globalThis; }
     get contentDocument() { return document; }
   }
+  // ---- Canvas 2D & WebGL / WebGL2 (lazy CPU rasterizer + persona GPU info) ----
+  class CanvasGradient {
+    constructor() { this._stops = []; }
+    addColorStop(offset, color) { this._stops.push([Number(offset), String(color)]); }
+  }
+  class CanvasPattern {}
+  class ImageData {
+    constructor(dataOrWidth, widthOrHeight, maybeHeight) {
+      if (dataOrWidth instanceof Uint8ClampedArray) {
+        this.data = dataOrWidth;
+        this.width = Number(widthOrHeight) || 0;
+        this.height = maybeHeight !== undefined ? Number(maybeHeight) : (this.width ? this.data.length / (4 * this.width) : 0);
+      } else {
+        this.width = Math.max(1, Number(dataOrWidth) | 0);
+        this.height = Math.max(1, Number(widthOrHeight) | 0);
+        this.data = new Uint8ClampedArray(this.width * this.height * 4);
+      }
+    }
+  }
+
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this._id = canvas._id;
+      this._fillStyle = "#000000";
+      this._strokeStyle = "#000000";
+      this._lineWidth = 1;
+      this._globalAlpha = 1;
+      this._font = "10px sans-serif";
+      this._lineDash = [];
+      this.textBaseline = "alphabetic";
+      this.textAlign = "start";
+      this.globalCompositeOperation = "source-over";
+      this.lineCap = "butt";
+      this.lineJoin = "miter";
+      this.miterLimit = 10;
+      this.shadowBlur = 0;
+      this.shadowColor = "rgba(0, 0, 0, 0)";
+      this.shadowOffsetX = 0;
+      this.shadowOffsetY = 0;
+    }
+    _op(cmd, extra) {
+      const payload = Object.assign({ id: this._id, cmd }, extra);
+      call("canvas.op", payload);
+    }
+    get fillStyle() { return this._fillStyle; }
+    set fillStyle(v) {
+      this._fillStyle = v;
+      const css = typeof v === "string" ? v : (v && v._stops && v._stops[0] ? v._stops[0][1] : "#000000");
+      this._op("setFillStyle", { value: css });
+    }
+    get strokeStyle() { return this._strokeStyle; }
+    set strokeStyle(v) {
+      this._strokeStyle = v;
+      const css = typeof v === "string" ? v : (v && v._stops && v._stops[0] ? v._stops[0][1] : "#000000");
+      this._op("setStrokeStyle", { value: css });
+    }
+    get lineWidth() { return this._lineWidth; }
+    set lineWidth(v) { const n = Number(v); if (n > 0) { this._lineWidth = n; this._op("setLineWidth", { value: n }); } }
+    get globalAlpha() { return this._globalAlpha; }
+    set globalAlpha(v) { const n = Number(v); if (n >= 0 && n <= 1) { this._globalAlpha = n; this._op("setGlobalAlpha", { value: n }); } }
+    get font() { return this._font; }
+    set font(v) { this._font = String(v); this._op("setFont", { value: this._font }); }
+    save() { this._op("save"); }
+    restore() { this._op("restore"); }
+    translate(x, y) { this._op("translate", { x: Number(x) || 0, y: Number(y) || 0 }); }
+    scale(x, y) { this._op("scale", { x: Number(x) || 1, y: Number(y) || 1 }); }
+    rotate(angle) { this._op("rotate", { angle: Number(angle) || 0 }); }
+    setTransform(a, b, c, d, e, f) {
+      this._op("setTransform", {
+        a: Number(a) || 0, b: Number(b) || 0, c: Number(c) || 0,
+        d: Number(d) || 0, e: Number(e) || 0, f: Number(f) || 0,
+      });
+    }
+    transform(a, b, c, d, e, f) { this.setTransform(a, b, c, d, e, f); }
+    resetTransform() { this._op("resetTransform"); }
+    fillRect(x, y, w, h) { this._op("fillRect", { x: Number(x) || 0, y: Number(y) || 0, w: Number(w) || 0, h: Number(h) || 0 }); }
+    strokeRect(x, y, w, h) { this._op("strokeRect", { x: Number(x) || 0, y: Number(y) || 0, w: Number(w) || 0, h: Number(h) || 0 }); }
+    clearRect(x, y, w, h) { this._op("clearRect", { x: Number(x) || 0, y: Number(y) || 0, w: Number(w) || 0, h: Number(h) || 0 }); }
+    beginPath() { this._op("beginPath"); }
+    moveTo(x, y) { this._op("moveTo", { x: Number(x) || 0, y: Number(y) || 0 }); }
+    lineTo(x, y) { this._op("lineTo", { x: Number(x) || 0, y: Number(y) || 0 }); }
+    quadraticCurveTo(cx, cy, x, y) { this._op("quadTo", { cx: Number(cx) || 0, cy: Number(cy) || 0, x: Number(x) || 0, y: Number(y) || 0 }); }
+    bezierCurveTo(x1, y1, x2, y2, x, y) {
+      this._op("cubicTo", {
+        x1: Number(x1) || 0, y1: Number(y1) || 0, x2: Number(x2) || 0, y2: Number(y2) || 0,
+        x: Number(x) || 0, y: Number(y) || 0,
+      });
+    }
+    rect(x, y, w, h) { this._op("rect", { x: Number(x) || 0, y: Number(y) || 0, w: Number(w) || 0, h: Number(h) || 0 }); }
+    arc(x, y, r, start, end, ccw) {
+      this._op("arc", {
+        x: Number(x) || 0, y: Number(y) || 0, r: Number(r) || 0,
+        start: Number(start) || 0, end: Number(end) || 0, ccw: Boolean(ccw),
+      });
+    }
+    ellipse(x, y, rx, ry, _rot, start, end, ccw) {
+      this.arc(x, y, (Number(rx) + Number(ry)) * 0.5, start, end, ccw);
+    }
+    closePath() { this._op("closePath"); }
+    fill() { this._op("fill"); }
+    stroke() { this._op("stroke"); }
+    clip() {}
+    isPointInPath() { return false; }
+    fillText(text, x, y) { this._op("fillText", { text: String(text), x: Number(x) || 0, y: Number(y) || 0 }); }
+    strokeText(text, x, y) { this._op("strokeText", { text: String(text), x: Number(x) || 0, y: Number(y) || 0 }); }
+    measureText(text) {
+      const m = call("canvas.measureText", { id: this._id, text: String(text) }) || { width: 0 };
+      return {
+        width: m.width,
+        actualBoundingBoxAscent: 8,
+        actualBoundingBoxDescent: 2,
+        fontBoundingBoxAscent: 9,
+        fontBoundingBoxDescent: 3,
+      };
+    }
+    getImageData(sx, sy, sw, sh) {
+      const w = Math.max(1, Number(sw) | 0);
+      const h = Math.max(1, Number(sh) | 0);
+      const arr = call("canvas.getImageData", { id: this._id, x: Number(sx) | 0, y: Number(sy) | 0, w, h }) || [];
+      return new ImageData(new Uint8ClampedArray(arr), w, h);
+    }
+    createImageData(w, h) {
+      if (w instanceof ImageData) return new ImageData(w.width, w.height);
+      return new ImageData(w, h);
+    }
+    putImageData() {}
+    drawImage() {}
+    createLinearGradient() { return new CanvasGradient(); }
+    createRadialGradient() { return new CanvasGradient(); }
+    createPattern() { return new CanvasPattern(); }
+    setLineDash(d) { this._lineDash = Array.isArray(d) ? d.slice() : []; }
+    getLineDash() { return this._lineDash.slice(); }
+  }
+  CanvasRenderingContext2D.prototype[Symbol.toStringTag] = "CanvasRenderingContext2D";
+
+  const WEBGL_CONSTS = {
+    DEPTH_BUFFER_BIT: 0x0100,
+    STENCIL_BUFFER_BIT: 0x0400,
+    COLOR_BUFFER_BIT: 0x4000,
+    POINTS: 0x0000,
+    LINES: 0x0001,
+    TRIANGLES: 0x0004,
+    TRIANGLE_STRIP: 0x0005,
+    TRIANGLE_FAN: 0x0006,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    FRAGMENT_SHADER: 0x8b30,
+    VERTEX_SHADER: 0x8b31,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    FLOAT: 0x1406,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    RGBA: 0x1908,
+    RGB: 0x1907,
+    VENDOR: 0x1f00,
+    RENDERER: 0x1f01,
+    VERSION: 0x1f02,
+    SHADING_LANGUAGE_VERSION: 0x8b8c,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    MAX_VIEWPORT_DIMS: 0x0d3a,
+    RED_BITS: 0x0d52,
+    GREEN_BITS: 0x0d53,
+    BLUE_BITS: 0x0d54,
+    ALPHA_BITS: 0x0d55,
+    DEPTH_BITS: 0x0d56,
+    STENCIL_BITS: 0x0d57,
+    ALIASED_POINT_SIZE_RANGE: 0x846d,
+    ALIASED_LINE_WIDTH_RANGE: 0x846e,
+    MAX_CUBE_MAP_TEXTURE_SIZE: 0x851c,
+    MAX_VERTEX_ATTRIBS: 0x8869,
+    MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+    MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d,
+    MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8b4c,
+    MAX_VERTEX_UNIFORM_VECTORS: 0x8dfb,
+    MAX_VARYING_VECTORS: 0x8dfc,
+    MAX_FRAGMENT_UNIFORM_VECTORS: 0x8dfd,
+    MAX_RENDERBUFFER_SIZE: 0x84e8,
+    LOW_FLOAT: 0x8df0,
+    MEDIUM_FLOAT: 0x8df1,
+    HIGH_FLOAT: 0x8df2,
+    LOW_INT: 0x8df3,
+    MEDIUM_INT: 0x8df4,
+    HIGH_INT: 0x8df5,
+    UNMASKED_VENDOR_WEBGL: 0x9245,
+    UNMASKED_RENDERER_WEBGL: 0x9246,
+    NO_ERROR: 0,
+  };
+
+  class WebGLRenderingContext {
+    constructor(canvas, isWebgl2) {
+      this.canvas = canvas;
+      this._isWebgl2 = Boolean(isWebgl2);
+      this._clearColor = [0, 0, 0, 1];
+      this._drawCount = 0;
+      this._nextHandle = 1;
+      Object.assign(this, WEBGL_CONSTS);
+    }
+    get drawingBufferWidth() { return this.canvas.width; }
+    get drawingBufferHeight() { return this.canvas.height; }
+    getContextAttributes() {
+      return { alpha: true, antialias: true, depth: true, failIfMajorPerformanceCaveat: false, powerPreference: "default", premultipliedAlpha: true, preserveDrawingBuffer: false, stencil: false };
+    }
+    isContextLost() { return false; }
+    getError() { return 0; }
+    getSupportedExtensions() {
+      const exts = (cfg.hardware && cfg.hardware.webglExtensions) || [];
+      return exts.slice();
+    }
+    getExtension(name) {
+      const n = String(name);
+      const exts = (cfg.hardware && cfg.hardware.webglExtensions) || [];
+      if (!exts.includes(n)) return null;
+      if (n === "WEBGL_debug_renderer_info") {
+        return {
+          UNMASKED_VENDOR_WEBGL: 0x9245,
+          UNMASKED_RENDERER_WEBGL: 0x9246,
+        };
+      }
+      if (n === "EXT_texture_filter_anisotropic") {
+        return { MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff, TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe };
+      }
+      if (n === "WEBGL_lose_context") {
+        return { loseContext() {}, restoreContext() {} };
+      }
+      return {};
+    }
+    getParameter(pname) {
+      const hw = cfg.hardware || {};
+      switch (pname) {
+        case 0x1f00: return "WebKit";
+        case 0x1f01: return "WebKit WebGL";
+        case 0x1f02: return this._isWebgl2 ? "WebGL 2.0 (OpenGL ES 3.0 Chromium)" : "WebGL 1.0 (OpenGL ES 2.0 Chromium)";
+        case 0x8b8c: return this._isWebgl2 ? "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)" : "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)";
+        case 0x9245: return hw.gpuVendor || "Google Inc. (NVIDIA)";
+        case 0x9246: return hw.gpuRenderer || "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)";
+        case 0x0d33: return hw.webglMaxTextureSize || 16384;
+        case 0x0d3a: return new Int32Array(hw.webglMaxViewportDims || [32767, 32767]);
+        case 0x846d: return new Float32Array([1, 1024]);
+        case 0x846e: return new Float32Array([1, 1]);
+        case 0x0d52: case 0x0d53: case 0x0d54: case 0x0d55: return 8;
+        case 0x0d56: return 24;
+        case 0x0d57: return 0;
+        case 0x851c: case 0x84e8: return hw.webglMaxTextureSize || 16384;
+        case 0x8869: return 16;
+        case 0x8872: case 0x8b4c: return 16;
+        case 0x8b4d: return 32;
+        case 0x8dfb: return 4096;
+        case 0x8dfc: return 30;
+        case 0x8dfd: return 1024;
+        case 0x84ff: return 16;
+        default: return null;
+      }
+    }
+    getShaderPrecisionFormat(_shaderType, precisionType) {
+      if (precisionType === 0x8df2 || precisionType === 0x8df1 || precisionType === 0x8df0) {
+        return { rangeMin: 127, rangeMax: 127, precision: 23 };
+      }
+      return { rangeMin: 31, rangeMax: 30, precision: 0 };
+    }
+    createBuffer() { return { _h: this._nextHandle++ }; }
+    deleteBuffer() {}
+    bindBuffer() {}
+    bufferData() {}
+    createTexture() { return { _h: this._nextHandle++ }; }
+    deleteTexture() {}
+    bindTexture() {}
+    texImage2D() {}
+    texParameteri() {}
+    createFramebuffer() { return { _h: this._nextHandle++ }; }
+    bindFramebuffer() {}
+    createRenderbuffer() { return { _h: this._nextHandle++ }; }
+    bindRenderbuffer() {}
+    createShader(type) { return { _h: this._nextHandle++, type, source: "" }; }
+    deleteShader() {}
+    shaderSource(sh, src) { if (sh) sh.source = String(src); }
+    compileShader() {}
+    getShaderParameter(_sh, pname) { return pname === 0x8b81 ? true : null; }
+    getShaderInfoLog() { return ""; }
+    createProgram() { return { _h: this._nextHandle++ }; }
+    deleteProgram() {}
+    attachShader() {}
+    linkProgram() {}
+    useProgram() {}
+    getProgramParameter(_p, pname) { return pname === 0x8b82 ? true : null; }
+    getProgramInfoLog() { return ""; }
+    getAttribLocation() { return 0; }
+    getUniformLocation() { return { _h: this._nextHandle++ }; }
+    enableVertexAttribArray() {}
+    disableVertexAttribArray() {}
+    vertexAttribPointer() {}
+    uniform1f() {}
+    uniform2f() {}
+    uniform3f() {}
+    uniform4f() {}
+    uniform1i() {}
+    uniform2fv() {}
+    uniform3fv() {}
+    uniform4fv() {}
+    uniformMatrix4fv() {}
+    viewport() {}
+    scissor() {}
+    enable() {}
+    disable() {}
+    blendFunc() {}
+    depthFunc() {}
+    clearColor(r, g, b, a) { this._clearColor = [Number(r) || 0, Number(g) || 0, Number(b) || 0, Number(a) || 0]; }
+    clear() {}
+    drawArrays() { this._drawCount++; }
+    drawElements() { this._drawCount++; }
+    flush() {}
+    finish() {}
+    readPixels(_x, _y, width, height, _format, _type, pixels) {
+      const w = Math.max(1, Number(width) | 0);
+      const h = Math.max(1, Number(height) | 0);
+      const out = call("webgl.readPixels", {
+        w,
+        h,
+        clear: this._clearColor,
+        draws: this._drawCount,
+      }) || [];
+      if (pixels && typeof pixels.length === "number") {
+        const n = Math.min(pixels.length, out.length);
+        for (let i = 0; i < n; i++) pixels[i] = out[i];
+      }
+    }
+  }
+  Object.assign(WebGLRenderingContext, WEBGL_CONSTS);
+  WebGLRenderingContext.prototype[Symbol.toStringTag] = "WebGLRenderingContext";
+
+  class WebGL2RenderingContext extends WebGLRenderingContext {
+    constructor(canvas) { super(canvas, true); }
+  }
+  Object.assign(WebGL2RenderingContext, WEBGL_CONSTS);
+  WebGL2RenderingContext.prototype[Symbol.toStringTag] = "WebGL2RenderingContext";
+
   class HTMLCanvasElement extends HTMLElement {
+    constructor(id, tag, ns) {
+      super(id, tag, ns);
+      this._ctx2d = null;
+      this._ctxGl = null;
+    }
     get width() { return Number(this.getAttribute("width") || 300); }
-    set width(v) { this.setAttribute("width", String(v)); }
+    set width(v) {
+      const n = Math.max(0, Number(v) | 0);
+      this.setAttribute("width", String(n));
+      if (this._ctx2d) this._ctx2d._op("resize", { w: n, h: this.height });
+    }
     get height() { return Number(this.getAttribute("height") || 150); }
-    set height(v) { this.setAttribute("height", String(v)); }
-    getContext() { return null; }
-    toDataURL() { return "data:image/png;base64,"; }
+    set height(v) {
+      const n = Math.max(0, Number(v) | 0);
+      this.setAttribute("height", String(n));
+      if (this._ctx2d) this._ctx2d._op("resize", { w: this.width, h: n });
+    }
+    getContext(kind) {
+      const k = String(kind).toLowerCase();
+      if (k === "2d") {
+        if (!this._ctx2d) this._ctx2d = new CanvasRenderingContext2D(this);
+        return this._ctx2d;
+      }
+      if (k === "webgl" || k === "experimental-webgl") {
+        if (!this._ctxGl) this._ctxGl = new WebGLRenderingContext(this, false);
+        return this._ctxGl;
+      }
+      if (k === "webgl2") {
+        if (!this._ctxGl) this._ctxGl = new WebGL2RenderingContext(this);
+        return this._ctxGl;
+      }
+      return null;
+    }
+    toDataURL() {
+      return call("canvas.toDataURL", { id: this._id }) || "data:image/png;base64,";
+    }
+    toBlob(cb, type = "image/png") {
+      const url = this.toDataURL();
+      const b64 = url.split(",")[1] || "";
+      setTimeout(() => cb(new Blob([atob(b64)], { type })), 0);
+    }
   }
   class HTMLTemplateElement extends HTMLElement {
     get content() {
@@ -1160,8 +1541,14 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     open() {}
     close() {}
     execCommand() { return false; }
-    elementFromPoint() { return this.body; }
-    elementsFromPoint() { return this.body ? [this.body] : []; }
+    elementFromPoint(x, y) {
+      const id = call("layout.elementFromPoint", { x: Number(x) || 0, y: Number(y) || 0 });
+      return id !== null && id !== undefined ? wrapNode(id) : this.body;
+    }
+    elementsFromPoint(x, y) {
+      const el = this.elementFromPoint(x, y);
+      return el ? [el] : [];
+    }
     createRange() {
       return {
         selectNodeContents() {},
@@ -1646,7 +2033,12 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
   };
 
   // ---- Navigator (100% from Arc<Persona>) ----
-  const navigator = {
+  const hw = cfg.hardware || {};
+  const scr = cfg.screen || {};
+  const loc = cfg.locale || {};
+  const langList = Array.isArray(loc.languages) && loc.languages.length ? loc.languages : (cfg.languages || ["en-US"]);
+
+  const navigator = Object.assign(Object.create(Navigator.prototype), {
     userAgent: cfg.userAgent,
     appVersion: cfg.userAgent.replace(/^Mozilla\//, ""),
     appName: "Netscape",
@@ -1655,15 +2047,15 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     productSub: cfg.family === "firefox" ? "20100101" : "20030107",
     vendor: cfg.family === "firefox" ? "" : "Google Inc.",
     vendorSub: "",
-    platform: cfg.platform,
-    language: cfg.languages[0] || "en-US",
-    languages: Object.freeze(cfg.languages.slice()),
+    platform: hw.platform || cfg.platform,
+    language: loc.language || langList[0] || "en-US",
+    languages: Object.freeze(langList.slice()),
     webdriver: false,
     cookieEnabled: true,
     onLine: true,
-    hardwareConcurrency: 8,
-    deviceMemory: 8,
-    maxTouchPoints: 0,
+    hardwareConcurrency: hw.concurrency || 8,
+    deviceMemory: hw.deviceMemory || 8,
+    maxTouchPoints: hw.maxTouchPoints !== undefined ? hw.maxTouchPoints : 0,
     pdfViewerEnabled: true,
     doNotTrack: null,
     plugins: [],
@@ -1682,7 +2074,7 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
       fetch(url, { method: "POST", body: data }).catch(() => {});
       return true;
     },
-  };
+  });
   if (cfg.family === "chrome" && cfg.userAgentData) {
     const uad = cfg.userAgentData;
     navigator.userAgentData = {
@@ -1704,16 +2096,267 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     };
   }
 
-  // ---- Screen & Window geometry ----
-  const screen = {
-    width: 1920,
-    height: 1080,
-    availWidth: 1920,
-    availHeight: 1040,
-    colorDepth: 24,
-    pixelDepth: 24,
-    orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} },
+  // ---- Screen & Window geometry (100% from Arc<Persona>) ----
+  const screenWidth = scr.width || 1920;
+  const screenHeight = scr.height || 1080;
+  const availWidth = scr.availWidth || screenWidth;
+  const availHeight = scr.availHeight || Math.max(1, screenHeight - 40);
+  const innerWidthVal = scr.innerWidth || availWidth;
+  const innerHeightVal = scr.innerHeight || availHeight;
+  const colorDepthVal = scr.colorDepth || 24;
+  const dprVal = scr.devicePixelRatio || 1;
+  const screen = Object.assign(Object.create(Screen.prototype), {
+    width: screenWidth,
+    height: screenHeight,
+    availWidth,
+    availHeight,
+    colorDepth: colorDepthVal,
+    pixelDepth: colorDepthVal,
+    orientation: {
+      type: screenWidth >= screenHeight ? "landscape-primary" : "portrait-primary",
+      angle: 0,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  // ---- Per-realm Intl & Date timezone from Arc<Persona> (never global TZ) ----
+  const personaTz = loc.timezone || "UTC";
+  const personaLang = loc.language || langList[0] || "en-US";
+  const personaTzOffset = typeof loc.timezoneOffsetMinutes === "number" ? loc.timezoneOffsetMinutes : 0;
+  Date.prototype.getTimezoneOffset = function getTimezoneOffset() {
+    return personaTzOffset;
   };
+  if (typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function") {
+    const OrigDTF = Intl.DateTimeFormat;
+    const WrappedDTF = function DateTimeFormat(locales, options) {
+      const l = locales === undefined ? personaLang : locales;
+      const o = options ? Object.assign({}, options) : {};
+      if (!o.timeZone) o.timeZone = personaTz;
+      return new OrigDTF(l, o);
+    };
+    WrappedDTF.prototype = OrigDTF.prototype;
+    WrappedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+    Intl.DateTimeFormat = WrappedDTF;
+  }
+
+  // ---- Web Audio (OfflineAudioContext & AudioContext backed by pure-Rust DSP) ----
+  class AudioParam {
+    constructor(defaultVal) {
+      this.value = defaultVal;
+      this.defaultValue = defaultVal;
+    }
+    setValueAtTime(v) { this.value = Number(v); return this; }
+    linearRampToValueAtTime(v) { this.value = Number(v); return this; }
+    exponentialRampToValueAtTime(v) { this.value = Number(v); return this; }
+    setTargetAtTime(v) { this.value = Number(v); return this; }
+    cancelScheduledValues() { return this; }
+  }
+  class AudioBuffer {
+    constructor(channels, length, sampleRate, data) {
+      this.numberOfChannels = channels;
+      this.length = length;
+      this.sampleRate = sampleRate;
+      this.duration = length / sampleRate;
+      this._channelData = data instanceof Float32Array ? data : new Float32Array(data || length);
+    }
+    getChannelData() { return this._channelData; }
+    copyFromChannel(dest, _ch, start = 0) {
+      for (let i = 0; i < dest.length && start + i < this._channelData.length; i++) {
+        dest[i] = this._channelData[start + i];
+      }
+    }
+  }
+  class AudioNode extends EventTarget {
+    constructor(ctx) {
+      super();
+      this.context = ctx;
+    }
+    connect(dest) { return dest; }
+    disconnect() {}
+  }
+  class OscillatorNode extends AudioNode {
+    constructor(ctx) {
+      super(ctx);
+      this.type = "sine";
+      this.frequency = new AudioParam(440);
+      this.detune = new AudioParam(0);
+    }
+    start() {}
+    stop() {}
+  }
+  class DynamicsCompressorNode extends AudioNode {
+    constructor(ctx) {
+      super(ctx);
+      this.threshold = new AudioParam(-24);
+      this.knee = new AudioParam(30);
+      this.ratio = new AudioParam(12);
+      this.attack = new AudioParam(0.003);
+      this.release = new AudioParam(0.25);
+      this.reduction = 0;
+    }
+  }
+  class GainNode extends AudioNode {
+    constructor(ctx) {
+      super(ctx);
+      this.gain = new AudioParam(1);
+    }
+  }
+  class AnalyserNode extends AudioNode {
+    constructor(ctx) {
+      super(ctx);
+      this.fftSize = 2048;
+      this.frequencyBinCount = 1024;
+    }
+    getFloatFrequencyData(arr) { arr.fill(-100); }
+    getByteFrequencyData(arr) { arr.fill(0); }
+  }
+  class BaseAudioContext extends EventTarget {
+    constructor(sampleRate = 44100) {
+      super();
+      this.sampleRate = Number(sampleRate) || 44100;
+      this.currentTime = 0;
+      this.state = "running";
+      this.destination = new AudioNode(this);
+      this._oscillators = [];
+      this._compressors = [];
+      this._gains = [];
+    }
+    createOscillator() {
+      const n = new OscillatorNode(this);
+      this._oscillators.push(n);
+      return n;
+    }
+    createDynamicsCompressor() {
+      const n = new DynamicsCompressorNode(this);
+      this._compressors.push(n);
+      return n;
+    }
+    createGain() {
+      const n = new GainNode(this);
+      this._gains.push(n);
+      return n;
+    }
+    createAnalyser() { return new AnalyserNode(this); }
+    createBiquadFilter() { return new AudioNode(this); }
+    createBuffer(channels, length, sampleRate) { return new AudioBuffer(channels, length, sampleRate); }
+    close() { this.state = "closed"; return Promise.resolve(); }
+    resume() { this.state = "running"; return Promise.resolve(); }
+    suspend() { this.state = "suspended"; return Promise.resolve(); }
+  }
+  class AudioContext extends BaseAudioContext {
+    constructor(opts) {
+      super(opts && opts.sampleRate ? opts.sampleRate : 44100);
+      this.baseLatency = 0.01;
+      this.outputLatency = 0.01;
+    }
+  }
+  AudioContext.prototype[Symbol.toStringTag] = "AudioContext";
+
+  class OfflineAudioContext extends BaseAudioContext {
+    constructor(channelsOrOpts, length, sampleRate) {
+      let ch = 1, len = 5000, sr = 44100;
+      if (typeof channelsOrOpts === "object" && channelsOrOpts !== null) {
+        ch = Number(channelsOrOpts.numberOfChannels) || 1;
+        len = Number(channelsOrOpts.length) || 5000;
+        sr = Number(channelsOrOpts.sampleRate) || 44100;
+      } else {
+        ch = Number(channelsOrOpts) || 1;
+        len = Number(length) || 5000;
+        sr = Number(sampleRate) || 44100;
+      }
+      super(sr);
+      this._channels = ch;
+      this.length = len;
+      this.oncomplete = null;
+    }
+    startRendering() {
+      const osc = this._oscillators[0];
+      const comp = this._compressors[0];
+      const gain = this._gains[0];
+      const samples = call("audio.render", {
+        length: this.length,
+        sampleRate: this.sampleRate,
+        oscType: osc ? osc.type : "triangle",
+        frequency: osc ? osc.frequency.value : 10000,
+        gain: gain ? gain.gain.value : 1.0,
+        useCompressor: Boolean(comp),
+        threshold: comp ? comp.threshold.value : -50,
+        knee: comp ? comp.knee.value : 40,
+        ratio: comp ? comp.ratio.value : 12,
+      }) || [];
+      const buf = new AudioBuffer(this._channels, samples.length, this.sampleRate, new Float32Array(samples));
+      const ev = new Event("complete");
+      ev.renderedBuffer = buf;
+      return Promise.resolve().then(() => {
+        this.dispatchEvent(ev);
+        return buf;
+      });
+    }
+  }
+  OfflineAudioContext.prototype[Symbol.toStringTag] = "OfflineAudioContext";
+
+  // ---- Local-IP-safe RTCPeerConnection stub (never leaks host LAN IPs) ----
+  class RTCSessionDescription {
+    constructor(init = {}) {
+      this.type = init.type || "offer";
+      this.sdp = init.sdp || "";
+    }
+    toJSON() { return { type: this.type, sdp: this.sdp }; }
+  }
+  class RTCIceCandidate {
+    constructor(init = {}) {
+      this.candidate = init.candidate || "";
+      this.sdpMid = init.sdpMid || null;
+      this.sdpMLineIndex = init.sdpMLineIndex ?? null;
+    }
+  }
+  class RTCPeerConnection extends EventTarget {
+    constructor() {
+      super();
+      this.iceGatheringState = "new";
+      this.iceConnectionState = "new";
+      this.connectionState = "new";
+      this.signalingState = "stable";
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.onicecandidate = null;
+    }
+    createDataChannel(label) {
+      return Object.assign(new EventTarget(), { label: String(label || ""), readyState: "connecting", send() {}, close() {} });
+    }
+    createOffer() {
+      return Promise.resolve(new RTCSessionDescription({ type: "offer", sdp: "v=0\r\no=- 0 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n" }));
+    }
+    createAnswer() {
+      return Promise.resolve(new RTCSessionDescription({ type: "answer", sdp: "v=0\r\no=- 0 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n" }));
+    }
+    setLocalDescription(desc) {
+      this.localDescription = desc ? new RTCSessionDescription(desc) : null;
+      this.iceGatheringState = "complete";
+      const ev = new Event("icecandidate");
+      ev.candidate = null;
+      setTimeout(() => this.dispatchEvent(ev), 0);
+      return Promise.resolve();
+    }
+    setRemoteDescription(desc) {
+      this.remoteDescription = desc ? new RTCSessionDescription(desc) : null;
+      return Promise.resolve();
+    }
+    addIceCandidate() { return Promise.resolve(); }
+    close() { this.signalingState = "closed"; this.connectionState = "closed"; }
+  }
+  RTCPeerConnection.prototype[Symbol.toStringTag] = "RTCPeerConnection";
+
+  // ---- Standard prototype Symbol.toStringTag ----
+  Window.prototype[Symbol.toStringTag] = "Window";
+  Navigator.prototype[Symbol.toStringTag] = "Navigator";
+  Screen.prototype[Symbol.toStringTag] = "Screen";
+  Location.prototype[Symbol.toStringTag] = "Location";
+  History.prototype[Symbol.toStringTag] = "History";
+  Storage.prototype[Symbol.toStringTag] = "Storage";
+  Performance.prototype[Symbol.toStringTag] = "Performance";
+  Crypto.prototype[Symbol.toStringTag] = "Crypto";
 
   // ---- Base64, TextEncoder/Decoder, Crypto, Blob, FormData, Observers ----
   function btoa(str) { return call("util.btoa", { input: String(str) }); }
@@ -1850,9 +2493,52 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     takeRecords() { return []; }
   }
 
+  function evaluateMediaQuery(query) {
+    const q = String(query).trim().toLowerCase();
+    if (!q || q === "all" || q === "screen") return true;
+    if (q === "print") return false;
+    const clauses = q.split(/\s+and\s+/);
+    for (const raw of clauses) {
+      const c = raw.replace(/^\(/, "").replace(/\)$/, "").trim();
+      if (!c || c === "screen" || c === "all" || c === "only screen") continue;
+      if (c === "color") continue;
+      let m;
+      if ((m = c.match(/^min-width:\s*([0-9.]+)px$/))) {
+        if (innerWidthVal < parseFloat(m[1])) return false;
+      } else if ((m = c.match(/^max-width:\s*([0-9.]+)px$/))) {
+        if (innerWidthVal > parseFloat(m[1])) return false;
+      } else if ((m = c.match(/^min-height:\s*([0-9.]+)px$/))) {
+        if (innerHeightVal < parseFloat(m[1])) return false;
+      } else if ((m = c.match(/^max-height:\s*([0-9.]+)px$/))) {
+        if (innerHeightVal > parseFloat(m[1])) return false;
+      } else if ((m = c.match(/^min-device-width:\s*([0-9.]+)px$/))) {
+        if (screenWidth < parseFloat(m[1])) return false;
+      } else if ((m = c.match(/^max-device-width:\s*([0-9.]+)px$/))) {
+        if (screenWidth > parseFloat(m[1])) return false;
+      } else if ((m = c.match(/^prefers-color-scheme:\s*(\w+)$/))) {
+        if (m[1] !== "light") return false;
+      } else if ((m = c.match(/^(?:any-)?pointer:\s*(\w+)$/))) {
+        const expected = (hw.maxTouchPoints || 0) > 0 ? "coarse" : "fine";
+        if (m[1] !== expected) return false;
+      } else if ((m = c.match(/^(?:any-)?hover:\s*(\w+)$/))) {
+        const expected = (hw.maxTouchPoints || 0) > 0 ? "none" : "hover";
+        if (m[1] !== expected) return false;
+      } else if ((m = c.match(/^orientation:\s*(\w+)$/))) {
+        const expected = innerWidthVal >= innerHeightVal ? "landscape" : "portrait";
+        if (m[1] !== expected) return false;
+      } else if ((m = c.match(/^min-resolution:\s*([0-9.]+)(dppx|dpi)$/))) {
+        const target = m[2] === "dpi" ? parseFloat(m[1]) / 96 : parseFloat(m[1]);
+        if (dprVal < target) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function matchMedia(query) {
     return {
-      matches: false,
+      matches: evaluateMediaQuery(query),
       media: String(query),
       onchange: null,
       addListener() {},
@@ -1864,7 +2550,21 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
   }
 
   function getComputedStyle(el) {
-    return createStyleProxy(el);
+    if (!el || typeof el._id !== "number") return createStyleProxy(null);
+    const map = call("layout.computedStyle", { id: el._id }) || {};
+    const keys = Object.keys(map);
+    const base = {
+      get length() { return keys.length; },
+      getPropertyValue(prop) { return map[String(prop).toLowerCase()] || ""; },
+      item(i) { return keys[i] || ""; },
+      cssText: keys.map((k) => `${k}: ${map[k]}`).join("; "),
+    };
+    return new Proxy(base, {
+      get(target, prop) {
+        if (typeof prop === "symbol" || prop in target) return target[prop];
+        return target.getPropertyValue(camelToKebab(String(prop)));
+      },
+    });
   }
 
   function getSelection() {
@@ -1896,11 +2596,11 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     performance,
     console,
     crypto,
-    innerWidth: 1920,
-    innerHeight: 1080,
-    outerWidth: 1920,
-    outerHeight: 1080,
-    devicePixelRatio: 1,
+    innerWidth: innerWidthVal,
+    innerHeight: innerHeightVal,
+    outerWidth: screenWidth,
+    outerHeight: screenHeight,
+    devicePixelRatio: dprVal,
     scrollX: 0,
     scrollY: 0,
     pageXOffset: 0,
@@ -2005,6 +2705,27 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     HTMLFormElement,
     HTMLIFrameElement,
     HTMLCanvasElement,
+    CanvasRenderingContext2D,
+    CanvasGradient,
+    CanvasPattern,
+    ImageData,
+    WebGLRenderingContext,
+    WebGL2RenderingContext,
+    AudioContext,
+    webkitAudioContext: AudioContext,
+    OfflineAudioContext,
+    webkitOfflineAudioContext: OfflineAudioContext,
+    AudioBuffer,
+    AudioNode,
+    AudioParam,
+    OscillatorNode,
+    DynamicsCompressorNode,
+    GainNode,
+    AnalyserNode,
+    RTCPeerConnection,
+    webkitRTCPeerConnection: RTCPeerConnection,
+    RTCSessionDescription,
+    RTCIceCandidate,
     HTMLTemplateElement,
     Document,
     HTMLDocument,
