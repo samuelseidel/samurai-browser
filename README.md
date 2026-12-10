@@ -68,7 +68,7 @@ Requires the stable Rust toolchain (`rust-version = 1.88`, edition 2024) and a C
 ```bash
 # Build Chrome family (default)
 cargo build --release
-./target/release/samurai --version        # samurai 0.0.1 (chrome)
+./target/release/samurai --version        # samurai 0.1.0 (chrome)
 
 # Fetch a page, execute V8 JS, and dump post-JS HTML or text
 ./target/release/samurai fetch https://example.com --dump text
@@ -87,7 +87,7 @@ cargo build --release
 
 # Build Firefox family
 cargo build --release --no-default-features --features firefox
-./target/release/samurai --version        # samurai 0.0.1 (firefox)
+./target/release/samurai --version        # samurai 0.1.0 (firefox)
 ```
 
 > Both family builds output `./target/release/samurai`. Pass `--target-dir` to keep both side by side. Never pass `--all-features`, because enabling both JS engines in one binary is rejected at compile time.
