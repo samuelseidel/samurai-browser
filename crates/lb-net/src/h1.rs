@@ -31,6 +31,9 @@ where
     send_with_limit(io, req, DEFAULT_MAX_BODY).await
 }
 
+/// Reusable HTTP/1.1 client handle for keep-alive connection pooling.
+pub type H1Sender = http1::SendRequest<Full<Bytes>>;
+
 /// Send `req` over `io` as HTTP/1.1 and read the response. Adds `Host` first
 /// if `req` has none, and `Content-Length` after `Host`/`Connection` for a
 /// non-empty body without one. Fails with [`NetError::BodyTooLarge`] once the
@@ -40,6 +43,20 @@ pub async fn send_with_limit<S>(
     req: &Request,
     max_body: usize,
 ) -> Result<RawResponse, NetError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (raw, _sender) = connect_and_send(io, req, max_body).await?;
+    Ok(raw)
+}
+
+/// Open an HTTP/1.1 connection over `io`, send `req`, read the response, and
+/// return the keep-alive [`H1Sender`] if the connection remains reusable.
+pub async fn connect_and_send<S>(
+    io: S,
+    req: &Request,
+    max_body: usize,
+) -> Result<(RawResponse, Option<H1Sender>), NetError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -56,6 +73,32 @@ where
         }
     });
 
+    let (raw, reusable) = send_and_read(&mut sender, request, max_body).await?;
+    let keep = if reusable && !sender.is_closed() {
+        Some(sender)
+    } else {
+        None
+    };
+    Ok((raw, keep))
+}
+
+/// Send `req` over an existing keep-alive [`H1Sender`]. Returns `(raw, reusable)`.
+pub async fn send_on_existing(
+    sender: &mut H1Sender,
+    req: &Request,
+    max_body: usize,
+) -> Result<(RawResponse, bool), NetError> {
+    let request = build_request(req)?;
+    sender.ready().await?;
+    let (raw, reusable) = send_and_read(sender, request, max_body).await?;
+    Ok((raw, reusable && !sender.is_closed()))
+}
+
+async fn send_and_read(
+    sender: &mut H1Sender,
+    request: http::Request<Full<Bytes>>,
+    max_body: usize,
+) -> Result<(RawResponse, bool), NetError> {
     let response = sender.send_request(request).await?;
     let (parts, mut body) = response.into_parts();
 
@@ -69,12 +112,17 @@ where
         }
     }
 
-    Ok(RawResponse {
+    let headers = crate::h2::ordered(&parts.headers);
+    let server_closes = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close")
+    });
+    let raw = RawResponse {
         status: parts.status,
-        headers: crate::h2::ordered(&parts.headers),
+        headers,
         body: buf.freeze(),
         version: HttpVersion::Http1,
-    })
+    };
+    Ok((raw, !server_closes))
 }
 
 /// Origin-form request with headers in wire order.

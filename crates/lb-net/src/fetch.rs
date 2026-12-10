@@ -37,6 +37,28 @@ const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 struct SharedPool {
     dns: HashMap<(String, u16), (Instant, Vec<SocketAddr>)>,
     h2: HashMap<(String, u16), ::h2::client::SendRequest<Bytes>>,
+    /// Single-flight gate so concurrent requests to a cold HTTPS origin share
+    /// one TCP + BoringSSL TLS + HTTP/2 handshake instead of opening N copies.
+    h2_connecting: HashMap<(String, u16), Arc<tokio::sync::Notify>>,
+    /// Keep-alive HTTP/1.1 connection pool keyed by `(https, host, port)`.
+    h1: HashMap<(bool, String, u16), Vec<h1::H1Sender>>,
+}
+
+/// Ensures the single-flight `h2_connecting` entry is always removed and all
+/// waiting tasks are woken even on error or task cancellation.
+struct ConnectFlightGuard {
+    pool: Arc<Mutex<SharedPool>>,
+    key: (String, u16),
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ConnectFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.pool.lock() {
+            g.h2_connecting.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
 }
 
 /// An outgoing request. Headers are ordered.
@@ -393,25 +415,92 @@ async fn fetch_once(
     };
 
     let pool_key = (bare_host.to_ascii_lowercase(), port);
+    let h1_key = (https, pool_key.0.clone(), port);
 
-    // Fast path: reuse an already-established HTTP/2 connection to this origin.
+    // 1. Fast path: reuse an already-established HTTP/2 connection or wait on an
+    //    in-flight single-flight HTTPS handshake to this origin.
+    let mut flight_guard: Option<ConnectFlightGuard> = None;
     if https && ctx.pool_connections {
-        let pooled = ctx
+        loop {
+            enum Action {
+                ReuseH2(::h2::client::SendRequest<Bytes>),
+                Wait(Arc<tokio::sync::Notify>),
+                Connect(Arc<tokio::sync::Notify>),
+            }
+            let action = {
+                let mut g = ctx.pool.lock().expect("pool mutex");
+                if let Some(h2_client) = g.h2.get(&pool_key).cloned() {
+                    Action::ReuseH2(h2_client)
+                } else if let Some(notify) = g.h2_connecting.get(&pool_key).cloned() {
+                    Action::Wait(notify)
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    g.h2_connecting
+                        .insert(pool_key.clone(), Arc::clone(&notify));
+                    Action::Connect(notify)
+                }
+            };
+            match action {
+                Action::ReuseH2(h2_client) => {
+                    let wire_h2 = wire(HttpVersion::Http2);
+                    match h2::send_on_existing(&h2_client, &wire_h2, ctx.max_body).await {
+                        Ok(raw) => return finalize_response(ctx, req, raw),
+                        Err(e) => {
+                            tracing::debug!(host = bare_host, error = %e, "pooled h2 failed, reconnecting");
+                            if let Ok(mut g) = ctx.pool.lock() {
+                                g.h2.remove(&pool_key);
+                            }
+                        }
+                    }
+                }
+                Action::Wait(notify) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), notify.notified()).await;
+                    // Re-check pool; if ALPN was HTTP/1.1, proceed to H1 pool / connect.
+                    let has_h2 = ctx
+                        .pool
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| g.h2.contains_key(&pool_key));
+                    if has_h2 {
+                        continue;
+                    }
+                    break;
+                }
+                Action::Connect(notify) => {
+                    flight_guard = Some(ConnectFlightGuard {
+                        pool: Arc::clone(&ctx.pool),
+                        key: pool_key.clone(),
+                        notify,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. HTTP/1.1 keep-alive fast path (for plain HTTP or HTTPS origins that negotiated H1).
+    if ctx.pool_connections {
+        let maybe_h1 = ctx
             .pool
             .lock()
             .ok()
-            .and_then(|g| g.h2.get(&pool_key).cloned());
-        if let Some(h2_client) = pooled {
-            let wire_h2 = wire(HttpVersion::Http2);
-            match h2::send_on_existing(&h2_client, &wire_h2, ctx.max_body).await {
-                Ok(raw) => {
+            .and_then(|mut g| g.h1.get_mut(&h1_key).and_then(Vec::pop));
+        if let Some(mut sender) = maybe_h1 {
+            // Release any H2 single-flight guard since we already have an H1 connection.
+            drop(flight_guard.take());
+            let wire_h1 = wire(HttpVersion::Http1);
+            match h1::send_on_existing(&mut sender, &wire_h1, ctx.max_body).await {
+                Ok((raw, reusable)) => {
+                    if reusable && let Ok(mut g) = ctx.pool.lock() {
+                        let list = g.h1.entry(h1_key.clone()).or_default();
+                        if list.len() < 6 {
+                            list.push(sender);
+                        }
+                    }
                     return finalize_response(ctx, req, raw);
                 }
                 Err(e) => {
-                    tracing::debug!(host = bare_host, error = %e, "pooled h2 failed, reconnecting");
-                    if let Ok(mut g) = ctx.pool.lock() {
-                        g.h2.remove(&pool_key);
-                    }
+                    tracing::debug!(host = bare_host, error = %e, "pooled h1 failed, reconnecting");
                 }
             }
         }
@@ -431,26 +520,66 @@ async fn fetch_once(
     };
 
     let raw = match connector {
+        None if ctx.pool_connections => {
+            let (raw, keep) =
+                h1::connect_and_send(tcp, &wire(HttpVersion::Http1), ctx.max_body).await?;
+            if let Some(sender) = keep
+                && let Ok(mut g) = ctx.pool.lock()
+            {
+                let list = g.h1.entry(h1_key).or_default();
+                if list.len() < 6 {
+                    list.push(sender);
+                }
+            }
+            raw
+        }
         None => h1::send_with_limit(tcp, &wire(HttpVersion::Http1), ctx.max_body).await?,
         Some(connector) => {
             let (stream, version) = connector.connect(bare_host, tcp).await?;
             let wire = wire(version);
             match version {
                 HttpVersion::Http2 if ctx.pool_connections => {
-                    let (raw, h2_handle) =
-                        h2::connect_and_send(stream, &wire, &ctx.profile, ctx.max_body).await?;
-                    if let Ok(mut g) = ctx.pool.lock() {
-                        g.h2.insert(pool_key, h2_handle);
-                    }
+                    let pool_ref = Arc::clone(&ctx.pool);
+                    let pk = pool_key.clone();
+                    let mut fg = flight_guard.take();
+                    let (raw, _h2_handle) = h2::connect_and_send_with_hook(
+                        stream,
+                        &wire,
+                        &ctx.profile,
+                        ctx.max_body,
+                        move |handle| {
+                            if let Ok(mut g) = pool_ref.lock() {
+                                g.h2.insert(pk, handle);
+                            }
+                            // Wake all single-flight waiters immediately before reading body!
+                            drop(fg.take());
+                        },
+                    )
+                    .await?;
                     raw
                 }
                 HttpVersion::Http2 => {
                     h2::send_with_limit(stream, &wire, &ctx.profile, ctx.max_body).await?
                 }
+                HttpVersion::Http1 if ctx.pool_connections => {
+                    // Wake waiters early so they can open parallel H1 connections without waiting for body read.
+                    drop(flight_guard.take());
+                    let (raw, keep) = h1::connect_and_send(stream, &wire, ctx.max_body).await?;
+                    if let Some(sender) = keep
+                        && let Ok(mut g) = ctx.pool.lock()
+                    {
+                        let list = g.h1.entry(h1_key).or_default();
+                        if list.len() < 6 {
+                            list.push(sender);
+                        }
+                    }
+                    raw
+                }
                 HttpVersion::Http1 => h1::send_with_limit(stream, &wire, ctx.max_body).await?,
             }
         }
     };
+    drop(flight_guard);
 
     finalize_response(ctx, req, raw)
 }

@@ -308,7 +308,13 @@ impl Page {
             let Ok(resolved) = base.join(src.trim()) else {
                 return;
             };
-            if block_trackers && is_tracker_url(&resolved) {
+            if should_skip_script(
+                &self.document.borrow(),
+                script_id,
+                &resolved,
+                &base,
+                block_trackers,
+            ) {
                 return;
             }
             let fetched = if let Some(Some(cached)) = prefetched.map(|m| m.get(&script_id)) {
@@ -320,7 +326,9 @@ impl Page {
                 req.headers.push(("Sec-Fetch-Dest".into(), "script".into()));
                 req.headers
                     .push(("Sec-Fetch-Mode".into(), "no-cors".into()));
-                match tokio::time::timeout(Duration::from_secs(5), lb_net::fetch(net, req)).await {
+                match tokio::time::timeout(Duration::from_millis(2500), lb_net::fetch(net, req))
+                    .await
+                {
                     Ok(Ok(r)) => Ok(r),
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(_) => Err("script fetch timed out".into()),
@@ -521,8 +529,8 @@ impl Page {
             let next_oneshot = runtime.borrow().next_timer_due(false);
             let next_any = runtime.borrow().next_timer_due(true);
 
-            // Wait for short hydration timers (<= 500 ms) while network/DOM activity
-            // is still recent (< 800 ms) and we haven't spun on no-op heartbeat timers,
+            // Wait for immediate hydration timers (<= 120 ms) while network/DOM activity
+            // is still fresh (< 300 ms) and we haven't spun on no-op heartbeat timers,
             // OR honor an explicit `--wait-ms` window.
             let target_wake = if now < wait_until {
                 Some(
@@ -531,9 +539,9 @@ impl Page {
                         .min(deadline),
                 )
             } else if let Some(due) = next_oneshot {
-                if due <= now + Duration::from_millis(500)
-                    && idle_timer_ticks < 6
-                    && now.duration_since(last_activity) < Duration::from_millis(800)
+                if due <= now + Duration::from_millis(120)
+                    && idle_timer_ticks < 3
+                    && now.duration_since(last_activity) < Duration::from_millis(300)
                     && timer_ticks < opts.max_timer_ticks
                 {
                     Some(due.min(deadline))
@@ -682,7 +690,7 @@ fn collect_prefetch_jobs(
         let Ok(resolved) = base_url.join(src.trim()) else {
             continue;
         };
-        if block_trackers && is_tracker_url(&resolved) {
+        if should_skip_script(doc, id, &resolved, base_url, block_trackers) {
             continue;
         }
         let cookie_hdr = net.cookies.header_for(&resolved);
@@ -718,8 +726,11 @@ async fn prefetch_external_scripts(
                     if let Some(c) = cookie_hdr {
                         req.headers.push(("Cookie".into(), c));
                     }
-                    match tokio::time::timeout(Duration::from_secs(5), lb_net::fetch(&mut sub, req))
-                        .await
+                    match tokio::time::timeout(
+                        Duration::from_millis(1800),
+                        lb_net::fetch(&mut sub, req),
+                    )
+                    .await
                     {
                         Ok(Ok(r)) => Ok(r),
                         Ok(Err(e)) => Err(e.to_string()),
@@ -752,6 +763,16 @@ async fn prefetch_external_scripts(
     map
 }
 
+fn should_skip_script(
+    _doc: &Document,
+    _id: NodeId,
+    resolved: &Url,
+    _base_url: &Url,
+    block_trackers: bool,
+) -> bool {
+    block_trackers && is_tracker_url(resolved)
+}
+
 fn is_tracker_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -774,28 +795,59 @@ fn is_tracker_url(url: &Url) -> bool {
         "cookielaw.org",
         "didomi.io",
         "usercentrics.eu",
+        "consentmanager.net",
+        "sourcepoint.com",
+        "privacy-mgmt.com",
         "criteo.com",
         "criteo.net",
         "taboola.com",
         "outbrain.com",
         "adnxs.com",
         "adition.com",
+        "adform.net",
+        "pubmatic.com",
+        "rubiconproject.com",
+        "openx.net",
+        "casalemedia.com",
+        "smartadserver.com",
+        "yieldlove.com",
         "amazon-adsystem.com",
         "tiktok.com",
         "snap.licdn.com",
+        "licdn.com",
         "bat.bing.com",
         "mc.yandex.ru",
+        "gemius.pl",
+        "ssp.seznam.cz",
         "plausible.io",
         "amplitude.com",
         "mixpanel.com",
         "segment.com",
         "newrelic.com",
         "nr-data.net",
+        "quantserve.com",
+        "scorecardresearch.com",
+        "chartbeat.com",
+        "optimizely.com",
+        "tealiumiq.com",
+        "tiqcdn.com",
+        "piano.io",
+        "tinypass.com",
+        "fullstory.com",
+        "logrocket.com",
+        "bugsnag.com",
+        "rollbar.com",
+        "hubspot.com",
+        "intercom.io",
+        "zendesk.com",
+        "crisp.chat",
+        "livechatinc.com",
     ];
     TRACKER_SUFFIXES
         .iter()
         .any(|s| h == *s || h.ends_with(&format!(".{s}")))
         || h.starts_with("ccm.")
+        || h.starts_with("cmp.")
 }
 
 async fn execute_subfetches_parallel(
@@ -873,7 +925,7 @@ async fn execute_subfetches_parallel(
             let _permit = sem.acquire_owned().await;
             let resp_res = match sub_res {
                 Ok(mut sub) => {
-                    match tokio::time::timeout(Duration::from_secs(6), lb_net::fetch(&mut sub, req))
+                    match tokio::time::timeout(Duration::from_secs(4), lb_net::fetch(&mut sub, req))
                         .await
                     {
                         Ok(Ok(r)) => Ok(r),

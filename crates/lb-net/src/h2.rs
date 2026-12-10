@@ -71,16 +71,19 @@ where
 
 /// Open an HTTP/2 connection shaped by `profile`, send the first request
 /// before polling the driver (preserving browser SETTINGS / WINDOW_UPDATE /
-/// HEADERS frame ordering), and return the reusable multiplexed `SendRequest`
-/// handle alongside the response.
-pub async fn connect_and_send<S>(
+/// HEADERS frame ordering), invoke `on_ready(handle)` immediately once the
+/// multiplexed `SendRequest` handle is live (before reading the response body),
+/// and return the response + handle.
+pub async fn connect_and_send_with_hook<S, F>(
     io: S,
     req: &Request,
     profile: &ClientHelloProfile,
     max_body: usize,
+    on_ready: F,
 ) -> Result<(RawResponse, h2::client::SendRequest<Bytes>), NetError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(h2::client::SendRequest<Bytes>),
 {
     let builder = builder_for(profile)?;
     let request = build_request(req)?;
@@ -107,12 +110,30 @@ where
         }
     });
 
+    // Publish the live multiplexed handle immediately so any waiting tasks on
+    // this origin can send their HEADERS on the same RTT without waiting for
+    // the first response body to finish downloading.
+    on_ready(reusable.clone());
+
     if !end_of_stream {
         send_body(&mut stream, req.body.clone()).await?;
     }
 
     let raw = read_response(response, max_body).await?;
     Ok((raw, reusable))
+}
+
+/// Convenience wrapper around [`connect_and_send_with_hook`] with no hook.
+pub async fn connect_and_send<S>(
+    io: S,
+    req: &Request,
+    profile: &ClientHelloProfile,
+    max_body: usize,
+) -> Result<(RawResponse, h2::client::SendRequest<Bytes>), NetError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    connect_and_send_with_hook(io, req, profile, max_body, |_| {}).await
 }
 
 /// Send `req` as a new multiplexed stream on an already-established HTTP/2
