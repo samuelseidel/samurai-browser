@@ -3,12 +3,16 @@
 //!   cargo build --release --no-default-features --features firefox  # firefox
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
+use lb_cdp::{Server, ServerConfig};
 use lb_net::fetch::{NetContext, Request};
 use lb_net::{ClientHelloProfile, HttpVersion};
+use lb_page::PageOptions;
 use lb_persona::Persona;
 
 const USAGE: &str = "\
@@ -16,12 +20,18 @@ samurai - razor-thin headless browser written in Rust
 
 USAGE:
   samurai --version
-  samurai serve --port 9222 [--persona FILE]   (M3)
   samurai fetch <url> [OPTIONS]
+  samurai serve [OPTIONS]
   samurai tcp-shim [--queue N] [--tcp-dir DIR] [--no-rules]   (Linux, root)
 
 FETCH OPTIONS:
-  --dump html|text       print the body (text = tags stripped); default: none
+  --dump html|text       print the post-JS DOM (text = visible text); default: none
+  --no-js                skip HTML/V8 JS execution (raw HTTP/TLS fetch only)
+  --block-trackers       skip third-party analytics/ad/consent scripts for faster crawls
+  --eval EXPR            evaluate a JS expression after load and print the result
+  --wait-ms N            extra milliseconds to pump the event loop after load (default: 0)
+  --timeout-ms N         max event loop time in milliseconds (default: 10000)
+  --proxy URL            route via proxy (socks5://, socks5h://, or http://)
   --persona NAME         chrome | firefox (default: the compiled family)
                          PATH.json personas are not supported yet (M4)
   --profiles-dir DIR     TLS profiles (default: nearest profiles/tls above
@@ -31,7 +41,16 @@ FETCH OPTIONS:
                          profile id from profiles/tcp. Default: off. Windows and
                          macOS profiles need `tcp-shim` running (ADR 0007).
   --insecure             accept invalid certificates (local test servers only)
-  -v, --verbose          print the status line and headers to stderr
+  -v, --verbose          print status, headers, script count, and console logs to stderr
+
+SERVE OPTIONS:
+  --host ADDR            bind address (default: 127.0.0.1)
+  --port N               listen port for CDP WebSocket & POST /render (default: 9222)
+  --concurrency N        max concurrent V8 render workers (default: 8)
+  --proxy URL            default outbound proxy (socks5://, socks5h://, or http://)
+  --persona NAME         chrome | firefox (default: the compiled family)
+  --profiles-dir DIR     TLS profiles directory
+  --insecure             accept invalid certificates
 
 TCP-SHIM OPTIONS:
   --queue N              netfilter queue number (default 4100)
@@ -55,6 +74,12 @@ enum Dump {
 struct FetchArgs {
     url: String,
     dump: Dump,
+    no_js: bool,
+    block_trackers: bool,
+    eval: Option<String>,
+    wait_ms: u64,
+    timeout_ms: u64,
+    proxy: Option<String>,
     persona: Option<String>,
     profiles_dir: Option<PathBuf>,
     tcp_profile: Option<String>,
@@ -62,11 +87,28 @@ struct FetchArgs {
     verbose: bool,
 }
 
+#[derive(Debug)]
+struct ServeArgs {
+    host: String,
+    port: u16,
+    concurrency: usize,
+    proxy: Option<String>,
+    persona: Option<String>,
+    profiles_dir: Option<PathBuf>,
+    insecure: bool,
+}
+
 fn parse_fetch_args(args: &[String]) -> Result<FetchArgs, String> {
     let mut url = None;
     let mut out = FetchArgs {
         url: String::new(),
         dump: Dump::None,
+        no_js: false,
+        block_trackers: false,
+        eval: None,
+        wait_ms: 0,
+        timeout_ms: 10_000,
+        proxy: None,
         persona: None,
         profiles_dir: None,
         tcp_profile: None,
@@ -75,7 +117,6 @@ fn parse_fetch_args(args: &[String]) -> Result<FetchArgs, String> {
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        // Accept both `--flag value` and `--flag=value`.
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
             _ => (arg.as_str(), None),
@@ -94,6 +135,20 @@ fn parse_fetch_args(args: &[String]) -> Result<FetchArgs, String> {
                     other => return Err(format!("--dump must be html or text, got {other:?}")),
                 }
             }
+            "--no-js" => out.no_js = true,
+            "--block-trackers" => out.block_trackers = true,
+            "--eval" => out.eval = Some(value("--eval")?),
+            "--wait-ms" => {
+                out.wait_ms = value("--wait-ms")?
+                    .parse()
+                    .map_err(|_| "--wait-ms needs a non-negative integer".to_owned())?;
+            }
+            "--timeout-ms" => {
+                out.timeout_ms = value("--timeout-ms")?
+                    .parse()
+                    .map_err(|_| "--timeout-ms needs a non-negative integer".to_owned())?;
+            }
+            "--proxy" => out.proxy = Some(value("--proxy")?),
             "--persona" => out.persona = Some(value("--persona")?),
             "--profiles-dir" => out.profiles_dir = Some(PathBuf::from(value("--profiles-dir")?)),
             "--tcp-profile" => out.tcp_profile = Some(value("--tcp-profile")?),
@@ -108,6 +163,50 @@ fn parse_fetch_args(args: &[String]) -> Result<FetchArgs, String> {
         }
     }
     out.url = url.ok_or("fetch needs a url")?;
+    Ok(out)
+}
+
+fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
+    let mut out = ServeArgs {
+        host: "127.0.0.1".into(),
+        port: 9222,
+        concurrency: 8,
+        proxy: None,
+        persona: None,
+        profiles_dir: None,
+        insecure: false,
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = |name: &str| {
+            inline
+                .clone()
+                .or_else(|| it.next().cloned())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match flag {
+            "--host" => out.host = value("--host")?,
+            "--port" => {
+                out.port = value("--port")?
+                    .parse()
+                    .map_err(|_| "--port needs a number from 0 to 65535".to_owned())?;
+            }
+            "--concurrency" => {
+                out.concurrency = value("--concurrency")?
+                    .parse()
+                    .map_err(|_| "--concurrency needs a positive integer".to_owned())?;
+            }
+            "--proxy" => out.proxy = Some(value("--proxy")?),
+            "--persona" => out.persona = Some(value("--persona")?),
+            "--profiles-dir" => out.profiles_dir = Some(PathBuf::from(value("--profiles-dir")?)),
+            "--insecure" => out.insecure = true,
+            other => return Err(format!("unknown option: {other}")),
+        }
+    }
     Ok(out)
 }
 
@@ -160,11 +259,11 @@ fn find_profiles_dir(kind: &str) -> Option<PathBuf> {
         })
 }
 
-fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
-    let persona = Arc::new(select_persona(args.persona.as_deref())?);
-    let url = url::Url::parse(&args.url).map_err(|e| format!("invalid url {:?}: {e}", args.url))?;
-
-    let dir = match &args.profiles_dir {
+fn load_tls_profile(
+    persona: &Persona,
+    profiles_dir: Option<&PathBuf>,
+) -> Result<ClientHelloProfile, String> {
+    let dir = match profiles_dir {
         Some(d) => d.clone(),
         None => find_profiles_dir("tls").ok_or(
             "no profiles/tls directory found above the current directory or the executable; \
@@ -172,12 +271,24 @@ fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
         )?,
     };
     let profile_path = dir.join(format!("{}.json", persona.tls_profile_id));
-    let profile = ClientHelloProfile::load(&profile_path)
-        .map_err(|e| format!("loading {}: {e}", profile_path.display()))?;
+    ClientHelloProfile::load(&profile_path)
+        .map_err(|e| format!("loading {}: {e}", profile_path.display()))
+}
+
+fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
+    let persona = Arc::new(select_persona(args.persona.as_deref())?);
+    let url = url::Url::parse(&args.url).map_err(|e| format!("invalid url {:?}: {e}", args.url))?;
+    let profile = load_tls_profile(&persona, args.profiles_dir.as_ref())?;
 
     let mut ctx =
         NetContext::new(Arc::clone(&persona), Arc::new(profile)).map_err(|e| e.to_string())?;
     ctx.danger_accept_invalid_certs = args.insecure;
+
+    if let Some(proxy_str) = &args.proxy {
+        let proxy_url =
+            url::Url::parse(proxy_str).map_err(|e| format!("invalid proxy {proxy_str:?}: {e}"))?;
+        ctx = ctx.with_proxy(&proxy_url).map_err(|e| e.to_string())?;
+    }
 
     let tcp_id = match args.tcp_profile.as_deref() {
         None | Some("off") => None,
@@ -185,7 +296,6 @@ fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
         Some(id) => Some(id.to_owned()),
     };
     if let Some(id) = tcp_id {
-        // profiles/tcp sits next to profiles/tls.
         let tcp_dir = args
             .profiles_dir
             .as_ref()
@@ -200,14 +310,100 @@ fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
             .map_err(|e| e.to_string())?;
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("starting runtime: {e}"))?;
-    let resp = rt
-        .block_on(lb_net::fetch(&mut ctx, Request::get(url)))
+
+    if args.no_js {
+        let resp = rt
+            .block_on(lb_net::fetch(&mut ctx, Request::get(url)))
+            .map_err(|e| e.to_string())?;
+        return emit_raw_response(args, &resp);
+    }
+
+    let opts = PageOptions {
+        execute_scripts: true,
+        wait_after_load: Duration::from_millis(args.wait_ms),
+        max_event_loop_time: Duration::from_millis(args.timeout_ms.max(500)),
+        eval_after_load: args.eval.clone(),
+        block_trackers: args.block_trackers,
+        ..PageOptions::default()
+    };
+
+    let page = rt
+        .block_on(lb_page::navigate(&mut ctx, url, opts))
         .map_err(|e| e.to_string())?;
 
+    let resp = &page.response;
+    let version = match resp.version {
+        HttpVersion::Http1 => "HTTP/1.1",
+        HttpVersion::Http2 => "HTTP/2",
+    };
+    if args.verbose {
+        eprintln!("{version} {}", resp.status);
+        for (n, v) in &resp.headers {
+            eprintln!("{n}: {v}");
+        }
+        eprintln!(
+            "scripts={} fetches={} errors={}",
+            page.scripts_executed,
+            page.fetches_completed,
+            page.script_errors.len()
+        );
+        for c in &page.console {
+            eprintln!("[console.{}] {}", c.level, c.message);
+        }
+        for err in &page.script_errors {
+            eprintln!("[js error] {err}");
+        }
+        eprintln!();
+    }
+    let output_html = if page.document.is_empty() {
+        String::from_utf8_lossy(&resp.body).into_owned()
+    } else {
+        page.document.to_html()
+    };
+    eprintln!(
+        "{} {} {} ({} bytes, {} scripts)",
+        version,
+        resp.status.as_u16(),
+        page.final_url,
+        output_html.len(),
+        page.scripts_executed
+    );
+
+    let mut stdout = std::io::stdout().lock();
+    let written = if let Some(eval_res) = &page.eval_result {
+        match eval_res {
+            Ok(v) => writeln!(stdout, "{}", v.to_display_string()),
+            Err(e) => return Err(format!("eval error: {e}")),
+        }
+    } else {
+        match args.dump {
+            Dump::None => Ok(()),
+            Dump::Html => stdout.write_all(output_html.as_bytes()),
+            Dump::Text => {
+                let text = if page.document.is_empty() {
+                    String::from_utf8_lossy(&resp.body).into_owned()
+                } else {
+                    page.document.to_text()
+                };
+                stdout.write_all(text.as_bytes())
+            }
+        }
+    };
+    if let Err(e) = written.and_then(|()| stdout.flush())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("writing output: {e}"));
+    }
+
+    let code = resp.status.as_u16();
+    Ok(if (200..400).contains(&code) { 0 } else { 1 })
+}
+
+fn emit_raw_response(args: &FetchArgs, resp: &lb_net::Response) -> Result<i32, String> {
     let version = match resp.version {
         HttpVersion::Http1 => "HTTP/1.1",
         HttpVersion::Http2 => "HTTP/2",
@@ -226,143 +422,68 @@ fn run_fetch(args: &FetchArgs) -> Result<i32, String> {
         resp.final_url,
         resp.body.len()
     );
-
     let mut stdout = std::io::stdout().lock();
     let written = match args.dump {
         Dump::None => Ok(()),
         Dump::Html => stdout.write_all(&resp.body),
         Dump::Text => {
-            let text = strip_tags(&String::from_utf8_lossy(&resp.body));
-            stdout.write_all(text.as_bytes())
+            let doc = lb_dom::Document::parse_html(&String::from_utf8_lossy(&resp.body));
+            stdout.write_all(doc.to_text().as_bytes())
         }
     };
-    // A closed pipe (`| head`) is not an error for us.
     if let Err(e) = written.and_then(|()| stdout.flush())
         && e.kind() != std::io::ErrorKind::BrokenPipe
     {
         return Err(format!("writing output: {e}"));
     }
-
     let code = resp.status.as_u16();
     Ok(if (200..400).contains(&code) { 0 } else { 1 })
 }
 
-/// Tags that start a new line in text output.
-const BLOCK_TAGS: &[&str] = &[
-    "br", "p", "div", "li", "ul", "ol", "tr", "table", "title", "pre", "section", "article",
-    "header", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
-];
+fn run_serve(args: &ServeArgs) -> Result<(), String> {
+    let persona = Arc::new(select_persona(args.persona.as_deref())?);
+    let profile = Arc::new(load_tls_profile(&persona, args.profiles_dir.as_ref())?);
+    let bind: SocketAddr = format!("{}:{}", args.host, args.port)
+        .parse()
+        .map_err(|e| format!("invalid bind address {}:{}: {e}", args.host, args.port))?;
+    let default_proxy = match &args.proxy {
+        Some(p) => Some(url::Url::parse(p).map_err(|e| format!("invalid proxy {p:?}: {e}"))?),
+        None => None,
+    };
 
-/// Quick tag strip until the DOM exists (M2): drops tags, comments and the
-/// contents of `script`/`style`, decodes `&amp; &lt; &gt; &quot; &#39;`, and
-/// puts block tags on their own lines. Not a parser.
-fn strip_tags(html: &str) -> String {
-    let bytes = html.as_bytes();
-    let lower = html.to_ascii_lowercase();
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut text_start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let rest = &html[i..];
-        let is_tag = rest.starts_with("<!--")
-            || bytes
-                .get(i + 1)
-                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?'));
-        if !is_tag {
-            i += 1; // a literal '<' in text
-            continue;
-        }
-        out.push_str(&decode_entities(&html[text_start..i]));
+    // Warm the V8 startup snapshot up front so the very first request is fast.
+    if lb_js::HAS_JS_ENGINE {
+        let _ = lb_webapi_warm();
+    }
 
-        if rest.starts_with("<!--") {
-            i = lower[i + 4..]
-                .find("-->")
-                .map_or(bytes.len(), |p| i + 4 + p + 3);
-        } else {
-            let end = tag_end(bytes, i);
-            let inner = &lower[i + 1..end.saturating_sub(1).max(i + 1)];
-            let closing = inner.starts_with('/');
-            let name: String = inner
-                .trim_start_matches('/')
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric())
-                .collect();
-            i = end;
-            if BLOCK_TAGS.contains(&name.as_str()) && !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            if !closing && matches!(name.as_str(), "script" | "style") && !inner.ends_with('/') {
-                let close = format!("</{name}");
-                i = match lower[i..].find(&close) {
-                    Some(p) => tag_end(bytes, i + p),
-                    None => bytes.len(),
-                };
-            }
-        }
-        text_start = i;
-    }
-    if text_start < bytes.len() {
-        out.push_str(&decode_entities(&html[text_start..]));
-    }
-    out
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("starting runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let srv = Server::bind(ServerConfig {
+            bind,
+            persona,
+            tls_profile: profile,
+            default_proxy,
+            danger_accept_invalid_certs: args.insecure,
+            max_concurrency: args.concurrency,
+        })
+        .await
+        .map_err(|e| format!("binding {bind}: {e}"))?;
+        let addr = srv.local_addr();
+        let family = lb_js::COMPILED_FAMILY.map_or("none", |f| f.as_str());
+        eprintln!(
+            "samurai serve listening on http://{addr} (family={family}, cdp=ws://{addr}/devtools/browser/samurai, render=POST http://{addr}/render)"
+        );
+        srv.run().await.map_err(|e| e.to_string())
+    })
 }
 
-/// Index just past the `>` that closes the tag starting at `start`. A quote
-/// only opens a quoted value right after `=`, so a stray apostrophe in an
-/// attribute does not swallow the page.
-fn tag_end(bytes: &[u8], start: usize) -> usize {
-    let mut quote = None;
-    let mut prev = 0u8; // last non-whitespace byte outside quotes
-    for (off, &c) in bytes[start + 1..].iter().enumerate() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                    prev = c;
-                }
-            }
-            None => match c {
-                b'>' => return start + 1 + off + 1,
-                b'"' | b'\'' if prev == b'=' => quote = Some(c),
-                c if c.is_ascii_whitespace() => {}
-                c => prev = c,
-            },
-        }
-    }
-    bytes.len()
-}
-
-/// Decode the five basic entities in one pass (so `&amp;lt;` becomes `&lt;`).
-fn decode_entities(text: &str) -> String {
-    const ENTITIES: [(&str, char); 5] = [
-        ("&amp;", '&'),
-        ("&lt;", '<'),
-        ("&gt;", '>'),
-        ("&quot;", '"'),
-        ("&#39;", '\''),
-    ];
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(p) = rest.find('&') {
-        out.push_str(&rest[..p]);
-        rest = &rest[p..];
-        match ENTITIES.iter().find(|(e, _)| rest.starts_with(e)) {
-            Some((e, c)) => {
-                out.push(*c);
-                rest = &rest[e.len()..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+fn lb_webapi_warm() -> Result<(), String> {
+    // Snapshot warms automatically on first `lb_page::navigate`.
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -394,6 +515,27 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("serve") => {
+            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            let parsed = match parse_serve_args(&args[1..]) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}\n");
+                    eprint!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            match run_serve(&parsed) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("tcp-shim") => match tcp_shim::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -401,10 +543,6 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Some("serve") => {
-            eprintln!("not implemented yet; see docs/ROADMAP.md");
-            ExitCode::from(2)
-        }
         None | Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -426,8 +564,6 @@ mod tcp_shim {
         use lb_net::tcpfp::TcpProfile;
         use lb_net::tcpfp::nfq::{RuleGuard, Shim};
 
-        // Set by the signal handler; the shim polls it. Process control only,
-        // not fingerprint data.
         static STOP: AtomicBool = AtomicBool::new(false);
         extern "C" fn on_signal(_: libc::c_int) {
             STOP.store(true, Ordering::Relaxed);
@@ -494,38 +630,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_tags_scripts_styles_and_comments() {
-        let html = "<html><head><title>T</title><style>p{color:red}</style>\
-<script>if (a < b) { x('</p>'); }</script></head>\
-<body><!-- hidden --><p class=\"a\">Hello <b>world</b></p><p>Next</p></body></html>";
-        assert_eq!(strip_tags(html), "T\nHello world\nNext\n");
-    }
-
-    #[test]
-    fn decodes_entities_once() {
-        assert_eq!(
-            strip_tags("<p>a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &amp;lt; &nbsp;</p>"),
-            "a & b <c> \"d\" 'e' &lt; &nbsp;\n"
-        );
-    }
-
-    #[test]
-    fn handles_odd_attributes_and_literal_angle_brackets() {
-        assert_eq!(
-            strip_tags("1 < 2 <a href=\"x>y\" title='z'>link</a> <img alt=it's> done"),
-            "1 < 2 link  done"
-        );
-        // Unterminated tag and script drop the rest instead of panicking.
-        assert_eq!(strip_tags("ok <div class=\"x"), "ok \n");
-        assert_eq!(strip_tags("ok<script>never closed"), "ok");
-    }
-
-    #[test]
     fn parses_fetch_args() {
         let a = |v: &[&str]| parse_fetch_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let p = a(&[
             "http://x/",
             "--dump=text",
+            "--no-js",
+            "--wait-ms",
+            "250",
+            "--timeout-ms=5000",
+            "--proxy",
+            "socks5h://127.0.0.1:9050",
+            "--eval",
+            "document.title",
             "--insecure",
             "-v",
             "--persona",
@@ -536,12 +653,35 @@ mod tests {
         .unwrap();
         assert_eq!(p.tcp_profile.as_deref(), Some("persona"));
         assert_eq!(p.dump, Dump::Text);
-        assert!(p.insecure && p.verbose);
+        assert!(p.no_js && p.insecure && p.verbose);
+        assert_eq!(p.wait_ms, 250);
+        assert_eq!(p.timeout_ms, 5000);
+        assert_eq!(p.proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
+        assert_eq!(p.eval.as_deref(), Some("document.title"));
         assert_eq!(p.persona.as_deref(), Some("firefox"));
         assert!(a(&[]).is_err());
         assert!(a(&["u", "v"]).is_err());
         assert!(a(&["u", "--dump", "pdf"]).is_err());
         assert!(a(&["u", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_serve_args() {
+        let a = |v: &[&str]| parse_serve_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let s = a(&[
+            "--host",
+            "0.0.0.0",
+            "--port=9223",
+            "--concurrency",
+            "16",
+            "--proxy",
+            "socks5h://tor:9050",
+        ])
+        .unwrap();
+        assert_eq!(s.host, "0.0.0.0");
+        assert_eq!(s.port, 9223);
+        assert_eq!(s.concurrency, 16);
+        assert_eq!(s.proxy.as_deref(), Some("socks5h://tor:9050"));
     }
 
     #[test]

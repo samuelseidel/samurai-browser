@@ -14,6 +14,8 @@ pub enum NetError {
     Tls(String),
     #[error("http: {0}")]
     Http(String),
+    #[error("proxy: {0}")]
+    Proxy(String),
     #[error("body too large (limit {limit} bytes)")]
     BodyTooLarge { limit: usize },
     #[error("decode ({encoding}): {source}")]

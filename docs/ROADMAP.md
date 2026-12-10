@@ -5,10 +5,10 @@ Each milestone ends with something we can run and measure.
 | Milestone | Scope | Done when |
 |---|---|---|
 | **M0 Foundations** | Architecture docs, ADRs, workspace skeleton, CI, SFC32 port | `cargo build/test/clippy` green for both families ✅ |
-| **M1 Network** | `lb-net`: BoringSSL ClientHello profiles, h1 + forked h2, cookies, decompression, proxy. `samurai fetch <url>` | JA3/JA4 and Akamai H2 hash match real Chrome on our local TLS/H2 echo server ✅ (Chrome). Proxies moved to M2. |
+| **M1 Network** | `lb-net`: BoringSSL ClientHello profiles, h1 + forked h2, cookies, decompression, SOCKS5/HTTP proxies. `samurai fetch <url>` | JA3/JA4 and Akamai H2 hash match real Chrome on our local TLS/H2 echo server ✅ (Chrome). Proxies ✅. |
 | **M1b TCP stack** | `lb-net::tcpfp`: SYN profiles for Windows, macOS and Linux, socket options, `tcp-shim` (NFQUEUE): SYN, IP ID, SYN retransmit timing | Our own parser sees the profile's exact SYN, IP ID and retransmit timeline on loopback for all three ✅. Windows and macOS profiles re-captured from real devices ⏳ |
-| **M2 DOM + V8** | Arena DOM, html5ever sink, selectors, WebIDL codegen (Chromium set), V8 backend + snapshot, event loop, timers, fetch/XHR | `fetch --dump html` prints the DOM *after* scripts run. A WPT DOM subset passes. |
-| **M3 Layout + CDP core** | Lazy cascade, taffy layout, hit-testing, AX tree, CDP server with the domains in ARCHITECTURE.md | Playwright `connectOverCDP`: goto, evaluate, click, fill, getByRole, content all pass |
+| **M2 DOM + V8** | Arena DOM, html5ever sink, CSS selectors, V8 158 backend + pointer compression + startup snapshot, Web APIs, event loop, timers, fetch/XHR, dynamic `<script>` chunks | `fetch --dump html` prints the DOM *after* scripts run ✅. Loopback SPA + DOM/selector tests pass ✅. Full WebIDL codegen (`lb-webidl-gen`) remaining. |
+| **M3 Layout + CDP core** | CDP WebSocket server + `POST /render` (`samurai serve`), lazy cascade, taffy layout, hit-testing, AX tree | `samurai serve` CDP + `/render` loopback verified ✅. Layout/cascade/full Playwright suite remaining. |
 | **M4 Chrome fingerprints** | Persona v2, consistency rules + Chrome rules, navigator/UA-CH, screen, canvas, WebGL, audio, fonts, Intl/timezone, WebRTC, permissions | Chrome personas pass all consistency checks. Same seed gives the same fingerprint. |
 | **M4b Firefox family** | SpiderMonkey backend (`mozjs`), Gecko IDL set, Firefox TLS/H2/header profiles | Firefox 128 personas pass consistency and wire-fingerprint checks |
 | **M5 Behavior + SDK** | `lb-behavior`, `LightBrowser.human*`, Python SDK | `page.human_click` produces realistic event streams |

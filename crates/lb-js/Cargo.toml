@@ -6,9 +6,11 @@ license.workspace = true
 publish = false
 
 [features]
-# Exactly one engine per binary. The real `v8` / `mozjs` deps arrive in M2 / M4b.
-chrome = []
+# Exactly one engine per binary.
+chrome = ["dep:v8"]
 firefox = []
 
 [dependencies]
 lb-persona = { path = "../lb-persona" }
+serde_json = "1"
+v8 = { version = "158.1.0", features = ["v8_enable_pointer_compression"], optional = true }

@@ -22,19 +22,19 @@ Internal workspace library crates use the compact `lb-*` prefix.
 | Crate | Role | State |
 |---|---|---|
 | `lb-persona` | Persona model, `BrowserFamily`, consistency rules, `sfc32` | `sfc32` + M1 fields done |
-| `lb-js` | `JsEngine` trait; V8 (`chrome`) or SpiderMonkey (`firefox`) | trait + `COMPILED_FAMILY` |
-| `lb-net` | BoringSSL, hyper h1, forked h2 (`vendor/h2`), cookies, decoding, `fetch`, `tcpfp` (TCP SYN profiles, shim) | M1, M1b done; cache & proxies M2 |
+| `lb-js` | `JsEngine` trait; V8 158 (`chrome`, ptrcomp + snapshots) or SpiderMonkey (`firefox` stub) | M2 done (Chrome) |
+| `lb-net` | BoringSSL, hyper h1, forked h2 (`vendor/h2`), cookies, decoding, SOCKS5/HTTP proxies, `fetch`, `tcpfp` | M1, M1b, proxies done |
 | `lb-fptest` | Test support only, never shipped: ClientHello parser, JA3/JA4, Akamai H2, loopback capture server, profile builder, TCP SYN capture and JA4T | M1, M1b done |
-| `lb-dom` | Arena DOM, html5ever sink, selectors | M2 |
-| `lb-webidl-gen` | WebIDL to Rust codegen (build time) | M2 |
-| `lb-webapi` | fetch, XHR, timers, storage, canvas/WebGL/audio APIs | M2+ |
+| `lb-dom` | Arena DOM, `html5ever` sink, CSS selectors, HTML5/text serializer | M2 done |
+| `lb-webidl-gen` | WebIDL to Rust codegen (build time) | M2/M4 |
+| `lb-webapi` | DOM bindings, `fetch`, XHR, timers, storage, `URL`, `navigator`, `crypto`, `console` | M2 done |
 | `lb-css` | Lazy cascade | M3 |
 | `lb-layout` | taffy layout on demand, font metrics | M3 |
 | `lb-paint` | tiny-skia canvas | M4 |
-| `lb-page` | Event loop, navigation, frames, workers | M2/M3 |
-| `lb-cdp` | CDP server | M3 |
+| `lb-page` | Navigation, `<script>` & dynamic chunk loader, HTML event loop | M2 done |
+| `lb-cdp` | CDP WebSocket server + `POST /render` HTTP API | M3 core done |
 | `lb-behavior` | Human input simulation | M5 |
-| `bin/samurai` | CLI; picks family by feature; `fetch`, `tcp-shim` | `fetch`, `tcp-shim` done, `serve` stub |
+| `bin/samurai` | CLI; picks family by feature; `fetch`, `serve`, `tcp-shim` | `fetch`, `serve`, `tcp-shim` done |
 
 ## Commands
 ```bash

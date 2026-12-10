@@ -25,6 +25,7 @@ pub mod h1;
 pub mod h2;
 pub mod headers;
 pub mod profile;
+pub mod proxy;
 pub mod tcpfp;
 pub mod tls;
 

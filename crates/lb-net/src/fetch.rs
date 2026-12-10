@@ -18,6 +18,7 @@ use crate::cookies::CookieJar;
 use crate::error::NetError;
 use crate::headers::{self, OrderedHeaders};
 use crate::profile::ClientHelloProfile;
+use crate::proxy::{self, ProxyConfig};
 use crate::tcpfp::{self, TcpProfile};
 use crate::tls::TlsConnector;
 use crate::{decompress, h1, h2};
@@ -84,6 +85,8 @@ pub struct NetContext {
     /// the wire. Set it with [`NetContext::with_tcp_profile`].
     pub tcp_profile: Option<Arc<TcpProfile>>,
     pub cookies: CookieJar,
+    /// Optional HTTP CONNECT or SOCKS5 proxy (`socks5://`, `socks5h://`, `http://`).
+    pub proxy: Option<ProxyConfig>,
     /// Maximum body size, enforced on the wire and again after decoding.
     /// Default 32 MiB.
     pub max_body: usize,
@@ -113,6 +116,7 @@ impl NetContext {
             profile,
             tcp_profile: None,
             cookies: CookieJar::new(),
+            proxy: None,
             max_body: 32 << 20,
             danger_accept_invalid_certs: false,
             connector: None,
@@ -149,6 +153,13 @@ impl NetContext {
             }
         }
         self.tcp_profile = Some(tcp);
+        Ok(self)
+    }
+
+    /// Route all connections from this context through `proxy_url`
+    /// (`socks5://`, `socks5h://`, or `http://`).
+    pub fn with_proxy(mut self, proxy_url: &Url) -> Result<Self, NetError> {
+        self.proxy = Some(ProxyConfig::from_url(proxy_url)?);
         Ok(self)
     }
 
@@ -330,7 +341,13 @@ async fn fetch_once(
     } else {
         None
     };
-    let tcp = ctx.connect_tcp(bare_host, port).await?;
+    let tcp = if let Some(proxy_cfg) = ctx.proxy.clone() {
+        let mut s = ctx.connect_tcp(&proxy_cfg.host, proxy_cfg.port).await?;
+        proxy::handshake(&mut s, &proxy_cfg, bare_host, port).await?;
+        s
+    } else {
+        ctx.connect_tcp(bare_host, port).await?
+    };
 
     let raw = match connector {
         None => h1::send_with_limit(tcp, &wire(HttpVersion::Http1), ctx.max_body).await?,

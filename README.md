@@ -1,13 +1,19 @@
-# Samurai Browser
+<p align="center">
+  <img src="assets/logo.jpg" alt="Samurai Browser" width="220" />
+</p>
 
-**A razor-thin headless browser written from scratch in Rust.**
+<h1 align="center">Samurai Browser</h1>
 
-No GUI. Stock Playwright and Puppeteer control over the Chrome DevTools Protocol (CDP). Built for low memory footprint, high throughput, and consistent browser personas — from TCP SYN and TLS ClientHello to HTTP/2 frames, JavaScript engine, and device surfaces.
+<p align="center">
+  <strong>A razor-thin headless browser written from scratch in Rust.</strong>
+</p>
+
+No GUI. Stock Playwright and Puppeteer control over the Chrome DevTools Protocol (CDP), plus a fast native HTTP `/render` endpoint. Built for low memory footprint, high throughput, and consistent browser personas — from TCP SYN and TLS ClientHello to HTTP/2 frames, embedded V8 JavaScript execution, and device surfaces.
 
 [![CI](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
-> **Status:** **M1 (Network: BoringSSL TLS/H2)** and **M1b (TCP/IP stack shaping)** are complete and verified. **M2 (Arena DOM + embedded V8)** is next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** **M1 (Network: BoringSSL TLS/H2 + SOCKS5/HTTP proxies)**, **M1b (TCP/IP stack shaping)**, **M2 core (Arena DOM + `html5ever` + CSS selectors + embedded V8 158 with startup snapshots + Web APIs + event loop)**, and **M3 core (CDP WebSocket + `samurai serve` `/render` API)** are implemented and verified. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
@@ -64,9 +70,17 @@ Requires the stable Rust toolchain (`rust-version = 1.88`, edition 2024) and a C
 cargo build --release
 ./target/release/samurai --version        # samurai 0.0.1 (chrome)
 
-# Fetch a page and dump HTML or extracted text
+# Fetch a page, execute V8 JS, and dump post-JS HTML or text
 ./target/release/samurai fetch https://example.com --dump text
-./target/release/samurai fetch https://example.com --dump html -v
+./target/release/samurai fetch https://example.com --dump html --wait-ms 500 -v
+./target/release/samurai fetch https://example.com --eval "document.title"
+
+# Raw HTTP/TLS fetch without JS (M1 fast path) or via SOCKS5/Tor proxy
+./target/release/samurai fetch https://example.com --no-js --dump html
+./target/release/samurai fetch https://example.com --proxy socks5h://127.0.0.1:9050 --dump text
+
+# Start the CDP WebSocket + POST /render server
+./target/release/samurai serve --host 127.0.0.1 --port 9222
 
 # Build Firefox family
 cargo build --release --no-default-features --features firefox
@@ -108,10 +122,10 @@ sudo cargo test -p lb-net --test tcp_fingerprint -- --nocapture --test-threads=1
 | Milestone | Scope | Status |
 |---|---|---|
 | **M0 Foundations** | Architecture, ADRs, workspace skeleton, CI, deterministic SFC32 PRNG | Done |
-| **M1 Network** | BoringSSL TLS ClientHello profiles, hyper h1 + forked `h2`, cookies, decompression, `samurai fetch` | Done (Chrome) |
+| **M1 Network** | BoringSSL TLS ClientHello profiles, hyper h1 + forked `h2`, cookies, decompression, SOCKS5/HTTP proxies, `samurai fetch` | Done (Chrome) |
 | **M1b TCP Stack** | Windows / macOS / Linux SYN profiles, socket tuning, `samurai tcp-shim` (NFQUEUE: SYN, IP ID, retransmits) | Done (loopback) |
-| **M2 DOM + V8** | Arena DOM, `html5ever` sink, selectors, WebIDL bindings, embedded V8 + startup snapshot, event loop, `fetch`/XHR | Next |
-| **M3 Layout + CDP** | Lazy CSS cascade, `taffy` layout, AX tree, CDP WebSocket server (`connectOverCDP`) | Planned |
+| **M2 DOM + V8** | Arena DOM, `html5ever` sink, CSS selectors, embedded V8 158 + pointer compression + startup snapshot, Web APIs, event loop, `fetch`/XHR | Done (core) |
+| **M3 Layout + CDP** | CDP WebSocket server + `POST /render` (`samurai serve`), lazy CSS cascade, `taffy` layout, AX tree | In progress (`serve` done) |
 | **M4 Fingerprints** | Persona v2 + consistency rules, `navigator`/UA-CH, canvas (`tiny-skia`), WebGL, audio, fonts, Intl | Planned |
 | **M4b Firefox Family** | SpiderMonkey (`mozjs`), Gecko IDL set, Firefox TLS/H2/header parity | Planned |
 | **M5 Behavior + SDK** | Human-like input (`lb-behavior`), Python Playwright SDK (`sdk/python`) | Planned |

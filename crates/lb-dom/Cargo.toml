@@ -6,3 +6,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
+html5ever = "0.40"
+markup5ever = "0.40"

@@ -10,14 +10,17 @@ publish = false
 
 [features]
 default = ["chrome"]
-chrome = ["lb-js/chrome"]
-firefox = ["lb-js/firefox"]
+chrome = ["lb-js/chrome", "lb-page/chrome", "lb-cdp/chrome"]
+firefox = ["lb-js/firefox", "lb-page/firefox", "lb-cdp/firefox"]
 
 [dependencies]
+lb-cdp = { path = "../../crates/lb-cdp", default-features = false }
+lb-dom = { path = "../../crates/lb-dom" }
 lb-js = { path = "../../crates/lb-js", default-features = false }
-lb-persona = { path = "../../crates/lb-persona" }
 lb-net = { path = "../../crates/lb-net" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-url = "2"
+lb-page = { path = "../../crates/lb-page", default-features = false }
+lb-persona = { path = "../../crates/lb-persona" }
 # Signal handling for `tcp-shim` (Linux only).
 libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+url = "2"
