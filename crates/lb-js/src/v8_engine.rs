@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, Condvar, Mutex, Once};
 
 use lb_persona::BrowserFamily;
 
@@ -16,10 +16,84 @@ use crate::{HostHandler, JsEngine, JsError, JsValue, Realm};
 const DEFAULT_HEAP_LIMIT: usize = 128 * 1024 * 1024;
 
 static V8_INIT: Once = Once::new();
-/// V8's `SnapshotCreator` mutates global serializer/builtins state and cannot
-/// run concurrently with `Isolate::new` on another thread. `build_startup_snapshot`
-/// takes a write lock; `Isolate::new` takes a read lock.
-static SNAPSHOT_GATE: RwLock<()> = RwLock::new(());
+
+#[derive(Default)]
+struct IsolateGateState {
+    active_realms: usize,
+    creating_snapshot: bool,
+}
+
+/// V8's `SnapshotCreator` mutates process-global serializer/isolate-group state
+/// and cannot overlap with any live `v8::Isolate` on another thread.
+/// `SnapshotGateGuard` waits for `active_realms == 0`; `RealmGateGuard` stays
+/// held for the full lifetime of each `V8Realm` (dropped after `isolate`).
+static ISOLATE_GATE: (Mutex<IsolateGateState>, Condvar) = (
+    Mutex::new(IsolateGateState {
+        active_realms: 0,
+        creating_snapshot: false,
+    }),
+    Condvar::new(),
+);
+
+struct SnapshotGateGuard;
+
+impl SnapshotGateGuard {
+    fn acquire() -> Self {
+        let (lock, cvar) = &ISOLATE_GATE;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while st.creating_snapshot || st.active_realms > 0 {
+            st = cvar
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.creating_snapshot = true;
+        Self
+    }
+}
+
+impl Drop for SnapshotGateGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &ISOLATE_GATE;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.creating_snapshot = false;
+        cvar.notify_all();
+    }
+}
+
+struct RealmGateGuard;
+
+impl RealmGateGuard {
+    fn acquire() -> Self {
+        let (lock, cvar) = &ISOLATE_GATE;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while st.creating_snapshot {
+            st = cvar
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.active_realms += 1;
+        Self
+    }
+}
+
+impl Drop for RealmGateGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &ISOLATE_GATE;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active_realms = st.active_realms.saturating_sub(1);
+        if st.active_realms == 0 {
+            cvar.notify_all();
+        }
+    }
+}
 
 /// Initialize the process-wide V8 platform once (thread-safe).
 pub fn ensure_v8_initialized() {
@@ -33,9 +107,7 @@ pub fn ensure_v8_initialized() {
 /// Compile `bootstrap_js` into a V8 startup snapshot blob.
 pub fn build_startup_snapshot(bootstrap_js: &str) -> Result<Arc<[u8]>, JsError> {
     ensure_v8_initialized();
-    let _write_guard = SNAPSHOT_GATE
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _snapshot_guard = SnapshotGateGuard::acquire();
     let mut iso = v8::Isolate::snapshot_creator(None, None);
     {
         v8::scope!(let handle_scope, &mut iso);
@@ -104,11 +176,8 @@ impl JsEngine for V8Engine {
             let owned: Vec<u8> = snap.to_vec();
             params = params.snapshot_blob(v8::StartupData::from(owned));
         }
-        let _read_guard = SNAPSHOT_GATE
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gate = RealmGateGuard::acquire();
         let mut isolate = v8::Isolate::new(params);
-        drop(_read_guard);
         let context = {
             v8::scope!(let handle_scope, &mut isolate);
             let ctx = v8::Context::new(handle_scope, Default::default());
@@ -119,6 +188,7 @@ impl JsEngine for V8Engine {
             context,
             isolate,
             _host_slot: None,
+            _gate: gate,
         }
     }
 
@@ -136,13 +206,15 @@ struct HostSlot(Rc<RefCell<dyn HostHandler>>);
 /// Field drop order is safety-critical:
 /// 1. `dispatch_fn` and `context` drop first while `isolate` is still alive.
 /// 2. `isolate` drops second, tearing down all V8 closures and `v8::External`s.
-/// 3. `_host_slot` drops last so the raw pointer stored in `v8::External` is
+/// 3. `_host_slot` drops third so the raw pointer stored in `v8::External` is
 ///    valid for the entire lifetime of `isolate`.
+/// 4. `_gate` drops last so `SnapshotCreator` only runs when zero isolates exist.
 pub struct V8Realm {
     dispatch_fn: Option<v8::Global<v8::Function>>,
     context: v8::Global<v8::Context>,
     isolate: v8::OwnedIsolate,
     _host_slot: Option<Box<HostSlot>>,
+    _gate: RealmGateGuard,
 }
 
 impl Realm for V8Realm {
