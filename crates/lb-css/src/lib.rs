@@ -3,7 +3,7 @@
 //! Stylesheets and computed styles are parsed and resolved only when JS or CDP
 //! actually queries computed style or element geometry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cssparser::{Parser, Token};
 use lb_dom::{Document, NodeId};
@@ -150,8 +150,135 @@ pub fn parse_declarations(input: &str) -> Vec<Declaration> {
     out
 }
 
-/// Lazily resolve the [`ComputedStyle`] for `node` given document rules + inline `style` + UA defaults.
-pub fn compute_style(doc: &Document, node: NodeId, rules: &[StyleRule]) -> ComputedStyle {
+/// Fast rightmost-selector bucketed index over document [`StyleRule`]s.
+///
+/// Turns O(N * R) full-stylesheet scans into O(N * k) where `k` is typically
+/// 2–15 candidate rules matching the element's `#id`, `.class`, or `tag`.
+#[derive(Debug, Clone, Default)]
+pub struct RuleIndex {
+    pub rules: Vec<StyleRule>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+}
+
+impl RuleIndex {
+    pub fn build(rules: Vec<StyleRule>) -> Self {
+        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_class: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_tag: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut universal: Vec<usize> = Vec::new();
+
+        for (idx, rule) in rules.iter().enumerate() {
+            match extract_rightmost_key(&rule.selector) {
+                SelectorKey::Id(id) => by_id.entry(id).or_default().push(idx),
+                SelectorKey::Class(cls) => by_class.entry(cls).or_default().push(idx),
+                SelectorKey::Tag(tag) => by_tag.entry(tag).or_default().push(idx),
+                SelectorKey::Universal => universal.push(idx),
+            }
+        }
+        Self {
+            rules,
+            by_id,
+            by_class,
+            by_tag,
+            universal,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.rules.clear();
+        self.by_id.clear();
+        self.by_class.clear();
+        self.by_tag.clear();
+        self.universal.clear();
+    }
+
+    fn candidates_for(&self, doc: &Document, node: NodeId) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(id) = doc.get_attribute(node, "id")
+            && let Some(v) = self.by_id.get(id.trim())
+        {
+            out.extend_from_slice(v);
+        }
+        if let Some(cls_attr) = doc.get_attribute(node, "class") {
+            for cls in cls_attr.split_whitespace() {
+                if let Some(v) = self.by_class.get(cls) {
+                    out.extend_from_slice(v);
+                }
+            }
+        }
+        if let Some(tag) = doc.tag_name(node)
+            && let Some(v) = self.by_tag.get(&tag.to_ascii_lowercase())
+        {
+            out.extend_from_slice(v);
+        }
+        if !self.universal.is_empty() {
+            out.extend_from_slice(&self.universal);
+        }
+        if out.len() > 1 {
+            let mut seen = HashSet::with_capacity(out.len());
+            out.retain(|i| seen.insert(*i));
+        }
+        out
+    }
+}
+
+enum SelectorKey {
+    Id(String),
+    Class(String),
+    Tag(String),
+    Universal,
+}
+
+fn extract_rightmost_key(selector: &str) -> SelectorKey {
+    let rightmost = selector
+        .rsplit([' ', '\t', '\n', '\r', '>', '+', '~'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    if rightmost.is_empty() || rightmost == "*" || rightmost.contains(":not(") {
+        return SelectorKey::Universal;
+    }
+    if let Some(pos) = rightmost.find('#') {
+        let rest = &rightmost[pos + 1..];
+        let ident: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !ident.is_empty() {
+            return SelectorKey::Id(ident);
+        }
+    }
+    if let Some(pos) = rightmost.find('.') {
+        let rest = &rightmost[pos + 1..];
+        let ident: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !ident.is_empty() {
+            return SelectorKey::Class(ident);
+        }
+    }
+    let tag: String = rightmost
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if !tag.is_empty() {
+        return SelectorKey::Tag(tag.to_ascii_lowercase());
+    }
+    SelectorKey::Universal
+}
+
+/// Fast indexed style computation. When `parent` is provided (top-down layout
+/// walk), inherited typography/visibility properties are copied in O(1) without
+/// re-matching ancestors.
+pub fn compute_style_indexed(
+    doc: &Document,
+    node: NodeId,
+    index: &RuleIndex,
+    parent: Option<&ComputedStyle>,
+) -> ComputedStyle {
     let mut style = ComputedStyle::default();
 
     // Minimal HTML UA defaults (display & typography).
@@ -174,36 +301,49 @@ pub fn compute_style(doc: &Document, node: NodeId, rules: &[StyleRule]) -> Compu
             .insert("font-family".into(), "sans-serif".into());
     }
 
-    // Inherit typography from nearest ancestor inline/computed style.
-    let mut chain = Vec::new();
-    let mut cur = doc.node(node).parent;
-    while let Some(p) = cur {
-        if doc.node(p).is_element() {
-            chain.push(p);
+    if let Some(p) = parent {
+        for (k, v) in &p.props {
+            if is_inherited(k) {
+                style.props.insert(k.clone(), v.clone());
+            }
         }
-        cur = doc.node(p).parent;
-    }
-    for anc in chain.into_iter().rev() {
-        apply_matching_rules(doc, anc, rules, &mut style, true);
+    } else {
+        let mut chain = Vec::new();
+        let mut cur = doc.node(node).parent;
+        while let Some(p) = cur {
+            if doc.node(p).is_element() {
+                chain.push(p);
+            }
+            cur = doc.node(p).parent;
+        }
+        for anc in chain.into_iter().rev() {
+            apply_matching_rules_indexed(doc, anc, index, &mut style, true);
+        }
     }
 
-    // Apply all matching rules and inline styles to `node`.
-    apply_matching_rules(doc, node, rules, &mut style, false);
+    apply_matching_rules_indexed(doc, node, index, &mut style, false);
     if doc.has_attribute(node, "hidden") {
         style.props.insert("display".into(), "none".into());
     }
     style
 }
 
-fn apply_matching_rules(
+/// Lazily resolve the [`ComputedStyle`] for `node` given document rules + inline `style` + UA defaults.
+pub fn compute_style(doc: &Document, node: NodeId, rules: &[StyleRule]) -> ComputedStyle {
+    let index = RuleIndex::build(rules.to_vec());
+    compute_style_indexed(doc, node, &index, None)
+}
+
+fn apply_matching_rules_indexed(
     doc: &Document,
     node: NodeId,
-    rules: &[StyleRule],
+    index: &RuleIndex,
     style: &mut ComputedStyle,
     inherited_only: bool,
 ) {
     let mut matched: Vec<((u32, usize), &Declaration)> = Vec::new();
-    for rule in rules {
+    for idx in index.candidates_for(doc, node) {
+        let rule = &index.rules[idx];
         if doc.matches_selector(node, &rule.selector).unwrap_or(false) {
             let spec = rough_specificity(&rule.selector);
             for decl in &rule.declarations {

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use lb_css::{ComputedStyle, StyleRule, collect_document_rules, compute_style, parse_px};
+use lb_css::{ComputedStyle, RuleIndex, collect_document_rules, compute_style_indexed, parse_px};
 use lb_dom::{Document, NodeId};
 use lb_persona::Persona;
 use taffy::prelude::*;
@@ -139,8 +139,9 @@ pub fn measure_text(
 #[derive(Default)]
 pub struct LayoutEngine {
     cached_version: Option<u64>,
+    rules_version: Option<u64>,
     rects: HashMap<NodeId, LayoutRect>,
-    rules: Vec<StyleRule>,
+    rule_index: RuleIndex,
 }
 
 impl LayoutEngine {
@@ -151,8 +152,16 @@ impl LayoutEngine {
     /// Drop cached boxes and parsed rules (e.g. on idle memory pressure).
     pub fn clear(&mut self) {
         self.cached_version = None;
+        self.rules_version = None;
         self.rects.clear();
-        self.rules.clear();
+        self.rule_index.clear();
+    }
+
+    fn ensure_rules(&mut self, doc: &Document) {
+        if self.rules_version != Some(doc.mutation_version) {
+            self.rule_index = RuleIndex::build(collect_document_rules(doc));
+            self.rules_version = Some(doc.mutation_version);
+        }
     }
 
     /// Return the computed [`LayoutRect`] for `node`, computing layout lazily
@@ -162,12 +171,10 @@ impl LayoutEngine {
         self.rects.get(&node).copied().unwrap_or_default()
     }
 
-    /// Return computed CSS style for `node` (reusing parsed document rules).
+    /// Return computed CSS style for `node` (reusing indexed document rules).
     pub fn computed_style(&mut self, doc: &Document, node: NodeId) -> ComputedStyle {
-        if self.cached_version != Some(doc.mutation_version) {
-            self.rules = collect_document_rules(doc);
-        }
-        compute_style(doc, node, &self.rules)
+        self.ensure_rules(doc);
+        compute_style_indexed(doc, node, &self.rule_index, None)
     }
 
     /// Simple hit-test: deepest element whose computed box contains `(x, y)`.
@@ -200,7 +207,7 @@ impl LayoutEngine {
             return;
         }
         self.rects.clear();
-        self.rules = collect_document_rules(doc);
+        self.ensure_rules(doc);
 
         let Some(root_el) = doc.body().or_else(|| doc.document_element()) else {
             self.cached_version = Some(doc.mutation_version);
@@ -209,13 +216,16 @@ impl LayoutEngine {
 
         let mut taffy: TaffyTree<()> = TaffyTree::new();
         let mut dom_to_taffy: HashMap<NodeId, taffy::NodeId> = HashMap::new();
+        let mut remaining_nodes = 4_000usize;
         let root_taffy = build_taffy_subtree(
             doc,
             persona,
-            &self.rules,
+            &self.rule_index,
+            None,
             root_el,
             &mut taffy,
             &mut dom_to_taffy,
+            &mut remaining_nodes,
         );
 
         let vw = persona.screen.inner_width as f32;
@@ -241,16 +251,26 @@ impl LayoutEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_taffy_subtree(
     doc: &Document,
     persona: &Persona,
-    rules: &[StyleRule],
+    index: &RuleIndex,
+    parent_style: Option<&ComputedStyle>,
     dom_id: NodeId,
     taffy: &mut TaffyTree<()>,
     map: &mut HashMap<NodeId, taffy::NodeId>,
+    remaining_nodes: &mut usize,
 ) -> taffy::NodeId {
-    let cs = compute_style(doc, dom_id, rules);
+    let cs = compute_style_indexed(doc, dom_id, index, parent_style);
     let mut style = taffy_style_from_css(&cs);
+
+    if cs.display() == "none" || *remaining_nodes == 0 {
+        let tid = taffy.new_leaf(style).expect("taffy leaf");
+        map.insert(dom_id, tid);
+        return tid;
+    }
+    *remaining_nodes = remaining_nodes.saturating_sub(1);
 
     let elem_kids = doc.element_children(dom_id);
     if elem_kids.is_empty() {
@@ -286,10 +306,22 @@ fn build_taffy_subtree(
         return tid;
     }
 
-    let child_ids: Vec<taffy::NodeId> = elem_kids
-        .into_iter()
-        .map(|k| build_taffy_subtree(doc, persona, rules, k, taffy, map))
-        .collect();
+    let mut child_ids = Vec::with_capacity(elem_kids.len());
+    for k in elem_kids {
+        if *remaining_nodes == 0 {
+            break;
+        }
+        child_ids.push(build_taffy_subtree(
+            doc,
+            persona,
+            index,
+            Some(&cs),
+            k,
+            taffy,
+            map,
+            remaining_nodes,
+        ));
+    }
     let tid = taffy
         .new_with_children(style, &child_ids)
         .expect("taffy node");
