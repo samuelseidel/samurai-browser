@@ -11,6 +11,8 @@ chrome = ["lb-agent/chrome", "lb-js/chrome", "lb-page/chrome"]
 firefox = ["lb-agent/firefox", "lb-js/firefox", "lb-page/firefox"]
 
 [dependencies]
+bytes = "1"
+http = "1"
 lb-agent = { path = "../lb-agent", default-features = false }
 lb-ax = { path = "../lb-ax" }
 lb-dom = { path = "../lb-dom" }

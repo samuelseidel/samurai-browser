@@ -13,14 +13,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http::Method;
 use lb_agent::{AgentAction, AgentConfig, SessionCreateOptions, SessionManager};
 use lb_ax::SnapshotOptions;
 use lb_dom::NodeId;
 use lb_js::JsValue;
 use lb_net::ClientHelloProfile;
-use lb_net::fetch::NetContext;
+use lb_net::fetch::{NetContext, Request as NetRequest};
 use lb_net::tcpfp::TcpProfile;
-use lb_page::{Page, PageOptions};
+use lb_page::{CapturedResponse, Page, PageOptions, detect_block_page};
 use lb_paint::wireframe::WireframeOptions;
 use lb_persona::Persona;
 use serde::{Deserialize, Serialize};
@@ -43,10 +45,89 @@ pub struct ServerConfig {
     pub max_concurrency: usize,
 }
 
+/// Request body for zero-V8 `POST /fetch` (BoringSSL + H2/H1 + proxy + locale).
+#[derive(Debug, Deserialize)]
+pub struct FetchRequest {
+    pub url: String,
+    #[serde(default = "default_get")]
+    pub method: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub cookies: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub insecure: Option<bool>,
+}
+
+/// Response body for `POST /fetch`.
+#[derive(Debug, Serialize)]
+pub struct FetchResponse {
+    pub status: u16,
+    pub final_url: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cookies: Option<String>,
+    pub body: String,
+    pub block_detected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_type: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// A follow-up HTTP request executed inside a `/render` session's authenticated
+/// `NetContext` (reusing cookies, H2 pool, proxy, and locale persona earned
+/// during `navigation_url` / initial render).
+#[derive(Debug, Deserialize)]
+pub struct InPageRequest {
+    pub url: String,
+    #[serde(default = "default_get")]
+    pub method: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+/// Result of a single [`InPageRequest`].
+#[derive(Debug, Serialize)]
+pub struct InPageResult {
+    pub url: String,
+    pub final_url: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Request body for `POST /render`.
 #[derive(Debug, Deserialize)]
 pub struct RenderRequest {
     pub url: String,
+    #[serde(default = "default_get")]
+    pub method: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub cookies: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
     #[serde(default = "default_true")]
     pub js: bool,
     #[serde(default)]
@@ -61,6 +142,23 @@ pub struct RenderRequest {
     pub insecure: Option<bool>,
     #[serde(default = "default_true")]
     pub block_trackers: bool,
+    #[serde(default = "default_true")]
+    pub skip_js_on_block_page: bool,
+    #[serde(default)]
+    pub wait_for_selector: Option<String>,
+    #[serde(default)]
+    pub capture_responses: Vec<String>,
+    /// Optional warmup page URL visited first to acquire cookies/CSRF before
+    /// executing `in_page_requests` (or fetching `url`).
+    #[serde(default)]
+    pub navigation_url: Option<String>,
+    /// Optional follow-up API requests executed in the warmed `NetContext`.
+    #[serde(default)]
+    pub in_page_requests: Vec<InPageRequest>,
+}
+
+fn default_get() -> String {
+    "GET".into()
 }
 
 fn default_true() -> bool {
@@ -79,11 +177,21 @@ pub struct RenderResponse {
     pub title: String,
     pub html: String,
     pub text: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cookies: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eval_result: Option<String>,
     pub scripts_executed: usize,
     pub fetches_completed: usize,
     pub script_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_responses: Vec<CapturedResponse>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_page_results: Vec<InPageResult>,
+    pub block_detected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_type: Option<String>,
     pub elapsed_ms: u64,
 }
 
@@ -216,6 +324,30 @@ async fn handle_conn(
             }])
             .to_string();
             ws::write_http_json(&mut stream, 200, "OK", &body).await
+        }
+        ("POST", "/fetch") => {
+            let fetch_req: FetchRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let body = json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    return ws::write_http_json(&mut stream, 400, "Bad Request", &body).await;
+                }
+            };
+            requests.fetch_add(1, Ordering::Relaxed);
+            let _permit = concurrency
+                .acquire_owned()
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            match run_raw_fetch(cfg, fetch_req).await {
+                Ok(resp) => {
+                    let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                    ws::write_http_json(&mut stream, 200, "OK", &body).await
+                }
+                Err(err) => {
+                    let body = json!({ "error": err }).to_string();
+                    ws::write_http_json(&mut stream, 502, "Bad Gateway", &body).await
+                }
+            }
         }
         ("POST", "/render") => {
             let render_req: RenderRequest = match serde_json::from_slice(&req.body) {
@@ -487,18 +619,122 @@ async fn handle_agent_http(
     }
 }
 
+fn build_request_headers(
+    headers: &HashMap<String, String>,
+    content_type: Option<&str>,
+    cookies: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(headers.len() + 2);
+    let mut has_ct = false;
+    let mut has_cookie = false;
+    for (k, v) in headers {
+        let kl = k.to_ascii_lowercase();
+        if kl == "host" || kl == "content-length" || kl == "connection" {
+            continue;
+        }
+        if kl == "content-type" {
+            has_ct = true;
+        }
+        if kl == "cookie" {
+            has_cookie = true;
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    if !has_ct
+        && let Some(ct) = content_type
+        && !ct.trim().is_empty()
+    {
+        out.push(("Content-Type".into(), ct.to_owned()));
+    }
+    if !has_cookie
+        && let Some(c) = cookies
+        && !c.trim().is_empty()
+    {
+        out.push(("Cookie".into(), c.to_owned()));
+    }
+    out
+}
+
+fn persona_for_locale(base: &Arc<Persona>, locale: Option<&str>) -> Arc<Persona> {
+    match locale.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(loc) => Arc::new(base.with_locale(loc)),
+        None => Arc::clone(base),
+    }
+}
+
+/// Fast zero-V8 HTTP/TLS fetch (`POST /fetch`): runs directly on Tokio using
+/// BoringSSL + H2/H1 + proxy + locale-matched persona with zero V8/DOM overhead.
+async fn run_raw_fetch(cfg: Arc<ServerConfig>, req: FetchRequest) -> Result<FetchResponse, String> {
+    let t0 = Instant::now();
+    let url = Url::parse(&req.url).map_err(|e| format!("invalid url: {e}"))?;
+    let persona = persona_for_locale(&cfg.persona, req.locale.as_deref());
+    let mut net =
+        NetContext::new(persona, Arc::clone(&cfg.tls_profile)).map_err(|e| e.to_string())?;
+    net.danger_accept_invalid_certs = req.insecure.unwrap_or(cfg.danger_accept_invalid_certs);
+    net.block_private_net = cfg.block_private_net;
+    if let Some(p) = req.proxy.as_deref() {
+        let purl = Url::parse(p).map_err(|e| format!("invalid proxy: {e}"))?;
+        net = net.with_proxy(&purl).map_err(|e| e.to_string())?;
+    } else if let Some(p) = &cfg.default_proxy {
+        net = net.with_proxy(p).map_err(|e| e.to_string())?;
+    }
+    if let Some(tcp) = &cfg.tcp_profile {
+        net = net
+            .with_tcp_profile(Arc::clone(tcp))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
+        .unwrap_or(Method::GET);
+    let headers = build_request_headers(
+        &req.headers,
+        req.content_type.as_deref(),
+        req.cookies.as_deref(),
+    );
+    let body = req.body.map(Bytes::from).unwrap_or_default();
+    let net_req = NetRequest {
+        method,
+        url,
+        headers,
+        body,
+    };
+    let timeout = Duration::from_millis(req.timeout_ms.clamp(500, 60_000));
+    let resp = tokio::time::timeout(timeout, lb_net::fetch(&mut net, net_req))
+        .await
+        .map_err(|_| format!("fetch timed out after {} ms", timeout.as_millis()))?
+        .map_err(|e| e.to_string())?;
+
+    let status = resp.status.as_u16();
+    let body_str = String::from_utf8_lossy(&resp.body).into_owned();
+    let block_type = detect_block_page(status, &body_str).map(str::to_owned);
+    let cookies = net.cookies.header_for(&resp.final_url);
+
+    Ok(FetchResponse {
+        status,
+        final_url: resp.final_url.as_str().to_owned(),
+        headers: resp.headers,
+        cookies,
+        body: body_str,
+        block_detected: block_type.is_some(),
+        block_type,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
 /// Run a single `/render` request on a thread-pinned `current_thread` Tokio
 /// runtime so the V8 isolate never crosses OS threads.
 async fn run_render_on_worker(
     cfg: Arc<ServerConfig>,
     req: RenderRequest,
 ) -> Result<RenderResponse, String> {
+    let outer_timeout = Duration::from_millis(req.timeout_ms.clamp(500, 60_000) + 3_000);
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         let t0 = Instant::now();
         let res = (|| -> Result<RenderResponse, String> {
             let url = Url::parse(&req.url).map_err(|e| format!("invalid url: {e}"))?;
-            let mut net = NetContext::new(Arc::clone(&cfg.persona), Arc::clone(&cfg.tls_profile))
+            let persona = persona_for_locale(&cfg.persona, req.locale.as_deref());
+            let mut net = NetContext::new(persona, Arc::clone(&cfg.tls_profile))
                 .map_err(|e| e.to_string())?;
             net.danger_accept_invalid_certs =
                 req.insecure.unwrap_or(cfg.danger_accept_invalid_certs);
@@ -516,54 +752,179 @@ async fn run_render_on_worker(
                     .map_err(|e| e.to_string())?;
             }
 
-            let opts = PageOptions {
-                execute_scripts: req.js,
-                wait_after_load: Duration::from_millis(req.wait_ms),
-                max_event_loop_time: Duration::from_millis(req.timeout_ms.clamp(500, 60_000)),
-                eval_after_load: req.eval,
-                block_trackers: req.block_trackers,
-                ..PageOptions::default()
-            };
+            let timeout = Duration::from_millis(req.timeout_ms.clamp(500, 60_000));
+            let overall_deadline = Instant::now() + timeout;
+            let method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
+                .unwrap_or(Method::GET);
+            let extra_headers = build_request_headers(
+                &req.headers,
+                req.content_type.as_deref(),
+                req.cookies.as_deref(),
+            );
+            let request_body = req.body.map(Bytes::from).unwrap_or_default();
 
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| format!("worker runtime: {e}"))?;
 
+            // Optional warmup `navigation_url` to earn cookies/CSRF before main fetch / `in_page_requests`.
+            if let Some(nav_raw) = req.navigation_url.as_deref() {
+                let nav_url =
+                    Url::parse(nav_raw).map_err(|e| format!("invalid navigation_url: {e}"))?;
+                let nav_opts = PageOptions {
+                    execute_scripts: req.js,
+                    wait_after_load: Duration::from_millis(req.wait_ms.min(1000)),
+                    max_event_loop_time: overall_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5000)),
+                    block_trackers: req.block_trackers,
+                    skip_js_on_block_page: req.skip_js_on_block_page,
+                    ..PageOptions::default()
+                };
+                let _ = rt.block_on(lb_page::navigate(&mut net, nav_url, nav_opts));
+            }
+
+            let rem_budget = overall_deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(500));
+            let opts = PageOptions {
+                execute_scripts: req.js,
+                wait_after_load: Duration::from_millis(req.wait_ms),
+                max_event_loop_time: rem_budget,
+                eval_after_load: req.eval,
+                block_trackers: req.block_trackers,
+                skip_js_on_block_page: req.skip_js_on_block_page,
+                method,
+                request_body,
+                extra_headers,
+                wait_for_selector: req.wait_for_selector,
+                capture_response_patterns: req.capture_responses,
+                ..PageOptions::default()
+            };
+
             let page = rt
                 .block_on(lb_page::navigate(&mut net, url, opts))
                 .map_err(|e| e.to_string())?;
+
+            // Execute optional `in_page_requests` inside the warmed `NetContext`.
+            let mut in_page_results = Vec::with_capacity(req.in_page_requests.len());
+            for ipr in req.in_page_requests {
+                let rem = overall_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    in_page_results.push(InPageResult {
+                        url: ipr.url,
+                        final_url: String::new(),
+                        status: 0,
+                        headers: Vec::new(),
+                        body: String::new(),
+                        error: Some("render timeout budget exhausted".into()),
+                    });
+                    continue;
+                }
+                let parsed = match page.final_url.join(&ipr.url) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        in_page_results.push(InPageResult {
+                            url: ipr.url,
+                            final_url: String::new(),
+                            status: 0,
+                            headers: Vec::new(),
+                            body: String::new(),
+                            error: Some(format!("invalid url: {e}")),
+                        });
+                        continue;
+                    }
+                };
+                let mut hdrs =
+                    build_request_headers(&ipr.headers, ipr.content_type.as_deref(), None);
+                if !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("referer")) {
+                    hdrs.push(("Referer".into(), page.final_url.as_str().to_owned()));
+                }
+                let m = Method::from_bytes(ipr.method.trim().to_ascii_uppercase().as_bytes())
+                    .unwrap_or(Method::GET);
+                let sub_req = NetRequest {
+                    method: m,
+                    url: parsed,
+                    headers: hdrs,
+                    body: ipr.body.map(Bytes::from).unwrap_or_default(),
+                };
+                match rt.block_on(async {
+                    tokio::time::timeout(rem, lb_net::fetch(&mut net, sub_req)).await
+                }) {
+                    Ok(Ok(r)) => in_page_results.push(InPageResult {
+                        url: ipr.url,
+                        final_url: r.final_url.as_str().to_owned(),
+                        status: r.status.as_u16(),
+                        headers: r.headers,
+                        body: String::from_utf8_lossy(&r.body).into_owned(),
+                        error: None,
+                    }),
+                    Ok(Err(e)) => in_page_results.push(InPageResult {
+                        url: ipr.url,
+                        final_url: String::new(),
+                        status: 0,
+                        headers: Vec::new(),
+                        body: String::new(),
+                        error: Some(e.to_string()),
+                    }),
+                    Err(_) => in_page_results.push(InPageResult {
+                        url: ipr.url,
+                        final_url: String::new(),
+                        status: 0,
+                        headers: Vec::new(),
+                        body: String::new(),
+                        error: Some("in-page request timed out".into()),
+                    }),
+                }
+            }
 
             let eval_result = page.eval_result.map(|r| match r {
                 Ok(v) => v.to_display_string(),
                 Err(e) => format!("Error: {e}"),
             });
+            let html = if page.document.is_empty() {
+                String::from_utf8_lossy(&page.response.body).into_owned()
+            } else {
+                page.document.to_html()
+            };
+            let text = if page.document.is_empty() {
+                String::from_utf8_lossy(&page.response.body).into_owned()
+            } else {
+                page.document.to_text()
+            };
+            let cookies = net.cookies.header_for(&page.final_url);
+            let block_type = page.block_type.map(str::to_owned);
 
             Ok(RenderResponse {
                 status: page.response.status.as_u16(),
                 final_url: page.final_url.as_str().to_owned(),
                 title: page.document.title(),
-                html: if page.document.is_empty() {
-                    String::from_utf8_lossy(&page.response.body).into_owned()
-                } else {
-                    page.document.to_html()
-                },
-                text: if page.document.is_empty() {
-                    String::from_utf8_lossy(&page.response.body).into_owned()
-                } else {
-                    page.document.to_text()
-                },
+                html,
+                text,
+                headers: page.response.headers,
+                cookies,
                 eval_result,
                 scripts_executed: page.scripts_executed,
                 fetches_completed: page.fetches_completed,
                 script_errors: page.script_errors,
+                captured_responses: page.captured_responses,
+                in_page_results,
+                block_detected: block_type.is_some(),
+                block_type,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
             })
         })();
         let _ = tx.send(res);
     });
-    rx.await
-        .map_err(|_| "render worker terminated unexpectedly".to_owned())?
+    match tokio::time::timeout(outer_timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("render worker terminated unexpectedly".to_owned()),
+        Err(_) => Err(format!(
+            "render timed out after {} ms",
+            outer_timeout.as_millis()
+        )),
+    }
 }
 
 // ---- CDP WebSocket session backed by multi-target thread-pinned `Page`s ----
@@ -1471,5 +1832,203 @@ mod tests {
         )
         .await;
         assert_eq!(ev["result"]["result"]["value"], true);
+    }
+
+    #[cfg(feature = "chrome")]
+    #[tokio::test]
+    async fn fetch_render_capture_in_page_and_watchdog_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = target.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let (status, ct, extra, body) = if first_line.starts_with("POST /api/search") {
+                        let has_locale =
+                            req.to_ascii_lowercase().contains("accept-language: de-at");
+                        let has_cookie = req.contains("sid=abc123");
+                        (
+                            "200 OK",
+                            "application/json",
+                            "",
+                            json!({
+                                "ok": true,
+                                "locale_ok": has_locale,
+                                "cookie_ok": has_cookie,
+                                "echo": body_part,
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /warmup") {
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "Set-Cookie: sid=abc123; Path=/\r\n",
+                            "<!doctype html><html><body><p>warmed</p></body></html>".to_owned(),
+                        )
+                    } else if first_line.starts_with("GET /spa") {
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "",
+                            r#"<!doctype html><html><body><div id="app">loading</div>
+                            <script type="module">
+                              import noop from "./missing.js";
+                              fetch("/api/listings").then(r => r.json()).then(d => {
+                                const el = document.createElement("div");
+                                el.className = "listing-card";
+                                el.textContent = d.items[0] + ":" + (typeof ReadableStream) + ":" + (typeof customElements) + ":" + (typeof FileReader);
+                                document.getElementById("app").appendChild(el);
+                              });
+                            </script></body></html>"#
+                                .to_owned(),
+                        )
+                    } else if first_line.starts_with("GET /api/listings") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            "",
+                            r#"{"items":["Flat-101"]}"#.to_owned(),
+                        )
+                    } else if first_line.starts_with("GET /hang") {
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "",
+                            "<!doctype html><html><body><p>before</p><script>while(true){}</script></body></html>".to_owned(),
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", "", "missing".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let profile = ClientHelloProfile::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../profiles/tls/chrome_153_linux.json"
+        ))
+        .unwrap();
+        let srv = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            persona: Arc::new(Persona::default_chrome()),
+            tls_profile: Arc::new(profile),
+            tcp_profile: None,
+            default_proxy: None,
+            danger_accept_invalid_certs: true,
+            block_private_net: false,
+            max_concurrency: 4,
+        })
+        .await
+        .unwrap();
+        let srv_addr = srv.local_addr();
+        tokio::spawn(async move {
+            let _ = srv.run().await;
+        });
+
+        async fn post_json(addr: SocketAddr, path: &str, payload: &Value) -> Value {
+            let body_str = payload.to_string();
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                body_str.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            let text = String::from_utf8_lossy(&out);
+            let json_part = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            serde_json::from_str(json_part).unwrap()
+        }
+
+        // 1. Zero-V8 POST /fetch with locale + custom body + cookies
+        let f = post_json(
+            srv_addr,
+            "/fetch",
+            &json!({
+                "url": format!("http://127.0.0.1:{}/api/search", target_addr.port()),
+                "method": "POST",
+                "content_type": "application/json",
+                "body": "{\"q\":\"wien\"}",
+                "cookies": "sid=abc123",
+                "locale": "de-AT"
+            }),
+        )
+        .await;
+        assert_eq!(f["status"], 200);
+        let parsed: Value = serde_json::from_str(f["body"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["locale_ok"], true);
+        assert_eq!(parsed["cookie_ok"], true);
+        assert_eq!(parsed["echo"], "{\"q\":\"wien\"}");
+
+        // 2. POST /render with ESM module + Web APIs + wait_for_selector + capture_responses + navigation_url + in_page_requests
+        let r = post_json(
+            srv_addr,
+            "/render",
+            &json!({
+                "url": format!("http://127.0.0.1:{}/spa", target_addr.port()),
+                "navigation_url": format!("http://127.0.0.1:{}/warmup", target_addr.port()),
+                "locale": "de-AT",
+                "wait_for_selector": ".listing-card",
+                "capture_responses": ["/api/listings"],
+                "in_page_requests": [{
+                    "url": format!("http://127.0.0.1:{}/api/search", target_addr.port()),
+                    "method": "POST",
+                    "content_type": "application/json",
+                    "body": "{\"from\":\"in_page\"}"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(r["status"], 200);
+        let html = r["html"].as_str().unwrap();
+        assert!(
+            html.contains("Flat-101:function:object:function"),
+            "missing ESM/WebAPI hydration in html: {html}"
+        );
+        assert_eq!(r["captured_responses"].as_array().unwrap().len(), 1);
+        assert!(
+            r["captured_responses"][0]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Flat-101")
+        );
+        let ipr = &r["in_page_results"][0];
+        assert_eq!(ipr["status"], 200);
+        let ipr_body: Value = serde_json::from_str(ipr["body"].as_str().unwrap()).unwrap();
+        assert_eq!(ipr_body["cookie_ok"], true);
+        assert_eq!(ipr_body["locale_ok"], true);
+
+        // 3. Runaway while(true){} script must terminate within timeout_ms (no hang!)
+        let t0 = Instant::now();
+        let h = post_json(
+            srv_addr,
+            "/render",
+            &json!({
+                "url": format!("http://127.0.0.1:{}/hang", target_addr.port()),
+                "timeout_ms": 600
+            }),
+        )
+        .await;
+        assert_eq!(h["status"], 200);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "hang script exceeded budget: {:?}",
+            t0.elapsed()
+        );
     }
 }

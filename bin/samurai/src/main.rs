@@ -571,7 +571,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), String> {
         let addr = srv.local_addr();
         let family = lb_js::COMPILED_FAMILY.map_or("none", |f| f.as_str());
         eprintln!(
-            "samurai serve listening on http://{addr} (family={family}, ssrf_guard={}, cdp=ws://{addr}/devtools/browser/samurai, sessions=http://{addr}/sessions, render=POST http://{addr}/render)",
+            "samurai serve listening on http://{addr} (family={family}, ssrf_guard={}, cdp=ws://{addr}/devtools/browser/samurai, sessions=http://{addr}/sessions, fetch=POST http://{addr}/fetch, render=POST http://{addr}/render)",
             !args.allow_private_net
         );
         srv.run().await.map_err(|e| e.to_string())

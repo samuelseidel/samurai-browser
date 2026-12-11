@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lb_persona::BrowserFamily;
 
@@ -100,6 +101,26 @@ impl std::error::Error for JsError {}
 /// plus isolated worlds for CDP utility scripts.
 pub trait Realm {
     fn evaluate(&mut self, source: &str, url: &str) -> Result<JsValue, JsError>;
+    /// Evaluate `source` with a hard wall-clock execution timeout (terminating
+    /// runaway loops inside V8 when the timeout expires).
+    fn evaluate_with_timeout(
+        &mut self,
+        source: &str,
+        url: &str,
+        _timeout: Duration,
+    ) -> Result<JsValue, JsError> {
+        self.evaluate(source, url)
+    }
+    /// Evaluate an ES module (`<script type="module">`) with a hard wall-clock
+    /// timeout.
+    fn evaluate_module_with_timeout(
+        &mut self,
+        source: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<JsValue, JsError> {
+        self.evaluate_with_timeout(source, url, timeout)
+    }
     /// Run queued promise jobs until empty.
     fn perform_microtask_checkpoint(&mut self);
     /// Install the native host callback by invoking a one-shot global bootstrap
@@ -115,6 +136,15 @@ pub trait Realm {
     /// timers, fetch resolutions, and lifecycle events) without polluting
     /// `globalThis`.
     fn dispatch_event(&mut self, kind: &str, payload: &str) -> Result<JsValue, JsError>;
+    /// Invoke the internal dispatch callback with a hard wall-clock timeout.
+    fn dispatch_event_with_timeout(
+        &mut self,
+        kind: &str,
+        payload: &str,
+        _timeout: Duration,
+    ) -> Result<JsValue, JsError> {
+        self.dispatch_event(kind, payload)
+    }
     /// Hint the engine to collect garbage when idle.
     fn low_memory_notification(&mut self);
 }

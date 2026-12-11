@@ -21,6 +21,7 @@ lb-net = { path = "../lb-net" }
 lb-paint = { path = "../lb-paint" }
 lb-persona = { path = "../lb-persona" }
 lb-webapi = { path = "../lb-webapi" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }

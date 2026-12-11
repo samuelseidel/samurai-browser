@@ -800,6 +800,14 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     }
   }
 
+  class ShadowRoot extends DocumentFragment {
+    constructor(host, mode) {
+      super();
+      this.host = host;
+      this.mode = mode || "open";
+    }
+  }
+
   class Element extends Node {
     constructor(id, tag, ns) {
       super(id, 1);
@@ -808,6 +816,14 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
       this._classList = null;
       this._style = null;
       this._dataset = null;
+      this._shadowRoot = null;
+    }
+    get shadowRoot() { return this._shadowRoot && this._shadowRoot.mode === "open" ? this._shadowRoot : null; }
+    attachShadow(init) {
+      const mode = (init && init.mode) || "open";
+      const sr = new ShadowRoot(this, mode);
+      this._shadowRoot = sr;
+      return sr;
     }
     get localName() { return this._tag; }
     get namespaceURI() { return this._ns; }
@@ -1873,6 +1889,191 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     clone() { return new Request(this); }
   }
 
+  class ReadableStream {
+    constructor(underlyingSource) {
+      this._chunks = [];
+      this._closed = false;
+      this._errored = null;
+      this.locked = false;
+      const controller = {
+        enqueue: (chunk) => { this._chunks.push(chunk); },
+        close: () => { this._closed = true; },
+        error: (e) => { this._errored = e; this._closed = true; },
+      };
+      if (underlyingSource && typeof underlyingSource.start === "function") {
+        try { underlyingSource.start(controller); } catch (e) { this._errored = e; }
+      }
+      this._pull = underlyingSource && typeof underlyingSource.pull === "function" ? underlyingSource.pull : null;
+      this._controller = controller;
+    }
+    getReader() {
+      this.locked = true;
+      const stream = this;
+      return {
+        read() {
+          if (stream._errored) return Promise.reject(stream._errored);
+          if (stream._chunks.length === 0 && !stream._closed && stream._pull) {
+            try { stream._pull(stream._controller); } catch (e) { return Promise.reject(e); }
+          }
+          if (stream._chunks.length > 0) {
+            return Promise.resolve({ value: stream._chunks.shift(), done: false });
+          }
+          return Promise.resolve({ value: undefined, done: true });
+        },
+        releaseLock() { stream.locked = false; },
+        cancel() { stream._closed = true; stream.locked = false; return Promise.resolve(); },
+        closed: Promise.resolve(),
+      };
+    }
+    cancel() { this._closed = true; return Promise.resolve(); }
+    pipeTo(dest) {
+      const reader = this.getReader();
+      const writer = dest && typeof dest.getWriter === "function" ? dest.getWriter() : null;
+      const pump = () => reader.read().then(({ value, done }) => {
+        if (done) return writer ? writer.close() : undefined;
+        return (writer ? writer.write(value) : Promise.resolve()).then(pump);
+      });
+      return pump();
+    }
+    pipeThrough(transform) {
+      if (transform && transform.writable) this.pipeTo(transform.writable);
+      return (transform && transform.readable) || new ReadableStream();
+    }
+    tee() {
+      const a = new ReadableStream({ start: (c) => { for (const x of this._chunks) c.enqueue(x); if (this._closed) c.close(); } });
+      const b = new ReadableStream({ start: (c) => { for (const x of this._chunks) c.enqueue(x); if (this._closed) c.close(); } });
+      return [a, b];
+    }
+    [Symbol.asyncIterator]() {
+      const reader = this.getReader();
+      return { next: () => reader.read() };
+    }
+  }
+
+  class WritableStream {
+    constructor(sink) {
+      this._sink = sink || {};
+      this.locked = false;
+    }
+    getWriter() {
+      this.locked = true;
+      const sink = this._sink;
+      const self = this;
+      return {
+        write(chunk) {
+          if (typeof sink.write === "function") return Promise.resolve(sink.write(chunk));
+          return Promise.resolve();
+        },
+        close() {
+          self.locked = false;
+          if (typeof sink.close === "function") return Promise.resolve(sink.close());
+          return Promise.resolve();
+        },
+        abort(reason) {
+          self.locked = false;
+          if (typeof sink.abort === "function") return Promise.resolve(sink.abort(reason));
+          return Promise.resolve();
+        },
+        releaseLock() { self.locked = false; },
+        ready: Promise.resolve(),
+        closed: Promise.resolve(),
+      };
+    }
+    abort() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+  }
+
+  class TransformStream {
+    constructor(transformer) {
+      const t = transformer || {};
+      let readableController;
+      this.readable = new ReadableStream({
+        start(c) { readableController = c; },
+      });
+      this.writable = new WritableStream({
+        write(chunk) {
+          if (typeof t.transform === "function") return t.transform(chunk, readableController);
+          readableController.enqueue(chunk);
+        },
+        close() {
+          if (typeof t.flush === "function") t.flush(readableController);
+          readableController.close();
+        },
+      });
+    }
+  }
+
+  class FileReader extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = 0;
+      this.result = null;
+      this.error = null;
+      this.onload = null;
+      this.onerror = null;
+      this.onloadend = null;
+    }
+    _finish(val) {
+      this.readyState = 2;
+      this.result = val;
+      queueMicrotask(() => {
+        const ev = new Event("load");
+        if (typeof this.onload === "function") this.onload(ev);
+        this.dispatchEvent(ev);
+        const end = new Event("loadend");
+        if (typeof this.onloadend === "function") this.onloadend(end);
+        this.dispatchEvent(end);
+      });
+    }
+    readAsText(blob) {
+      this.readyState = 1;
+      const txt = blob && typeof blob._text === "string" ? blob._text : String(blob || "");
+      this._finish(txt);
+    }
+    readAsDataURL(blob) {
+      this.readyState = 1;
+      const txt = blob && typeof blob._text === "string" ? blob._text : String(blob || "");
+      const mime = (blob && blob.type) || "application/octet-stream";
+      this._finish("data:" + mime + ";base64," + btoa(unescape(encodeURIComponent(txt))));
+    }
+    readAsArrayBuffer(blob) {
+      this.readyState = 1;
+      const txt = blob && typeof blob._text === "string" ? blob._text : String(blob || "");
+      this._finish(new TextEncoder().encode(txt).buffer);
+    }
+    abort() { this.readyState = 2; }
+  }
+  FileReader.EMPTY = 0;
+  FileReader.LOADING = 1;
+  FileReader.DONE = 2;
+
+  class CustomElementRegistry {
+    constructor() {
+      this._defs = new Map();
+      this._waiters = new Map();
+    }
+    define(name, ctor) {
+      const k = String(name).toLowerCase();
+      this._defs.set(k, ctor);
+      const list = this._waiters.get(k);
+      if (list) {
+        this._waiters.delete(k);
+        for (const r of list) r(ctor);
+      }
+    }
+    get(name) { return this._defs.get(String(name).toLowerCase()); }
+    whenDefined(name) {
+      const k = String(name).toLowerCase();
+      if (this._defs.has(k)) return Promise.resolve(this._defs.get(k));
+      return new Promise((resolve) => {
+        if (!this._waiters.has(k)) this._waiters.set(k, []);
+        this._waiters.get(k).push(resolve);
+      });
+    }
+    upgrade() {}
+  }
+  const customElements = new CustomElementRegistry();
+
   class Response {
     constructor(body, init) {
       const o = init || {};
@@ -1885,6 +2086,19 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
       this.redirected = Boolean(o.redirected);
       this.type = "basic";
       this.bodyUsed = false;
+      this._bodyStream = null;
+    }
+    get body() {
+      if (!this._bodyStream) {
+        const text = this._bodyText;
+        this._bodyStream = new ReadableStream({
+          start(c) {
+            if (text.length > 0) c.enqueue(new TextEncoder().encode(text));
+            c.close();
+          },
+        });
+      }
+      return this._bodyStream;
     }
     text() {
       this.bodyUsed = true;
@@ -2206,12 +2420,43 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     availHeight,
     colorDepth: colorDepthVal,
     pixelDepth: colorDepthVal,
-    orientation: {
+    orientation: Object.assign(new EventTarget(), {
       type: screenWidth >= screenHeight ? "landscape-primary" : "portrait-primary",
       angle: 0,
-      addEventListener() {},
-      removeEventListener() {},
-    },
+      onchange: null,
+      lock: () => Promise.resolve(),
+      unlock: () => {},
+    }),
+  });
+
+  const visualViewport = Object.assign(new EventTarget(), {
+    offsetLeft: 0,
+    offsetTop: 0,
+    pageLeft: 0,
+    pageTop: 0,
+    width: innerWidthVal,
+    height: innerHeightVal,
+    scale: 1,
+    onresize: null,
+    onscroll: null,
+  });
+
+  navigator.connection = Object.assign(new EventTarget(), {
+    effectiveType: "4g",
+    rtt: 50,
+    downlink: 10,
+    saveData: false,
+    onchange: null,
+  });
+  navigator.permissions = {
+    query: (desc) => Promise.resolve(Object.assign(new EventTarget(), {
+      name: (desc && desc.name) || "",
+      state: "prompt",
+      onchange: null,
+    })),
+  };
+  navigator.mediaDevices = Object.assign(new EventTarget(), {
+    enumerateDevices: () => Promise.resolve([]),
   });
 
   // ---- Per-realm Intl & Date timezone from Arc<Persona> (never global TZ) ----
@@ -2548,11 +2793,19 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
       const tmp = document.createElement("div");
       tmp.innerHTML = String(str);
       return {
+        nodeType: 9,
         documentElement: tmp,
-        body: tmp,
+        head: tmp.querySelector("head") || tmp,
+        body: tmp.querySelector("body") || tmp,
+        get title() {
+          const t = tmp.querySelector("title");
+          return t ? t.textContent : "";
+        },
+        getElementById: (id) => tmp.querySelector("#" + String(id)),
         querySelector: (s) => tmp.querySelector(s),
         querySelectorAll: (s) => tmp.querySelectorAll(s),
         getElementsByTagName: (t) => tmp.getElementsByTagName(t),
+        getElementsByClassName: (c) => tmp.getElementsByClassName(c),
       };
     }
   }
@@ -2574,8 +2827,32 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     disconnect() {}
   }
   class IntersectionObserver {
-    constructor(cb) { this._cb = cb; }
-    observe() {}
+    constructor(cb, opts) {
+      this._cb = cb;
+      this.root = (opts && opts.root) || null;
+      this.rootMargin = (opts && opts.rootMargin) || "0px";
+      this.thresholds = Array.isArray(opts && opts.threshold) ? opts.threshold : [0];
+    }
+    observe(target) {
+      if (typeof this._cb === "function" && target) {
+        queueMicrotask(() => {
+          try {
+            const rect = typeof target.getBoundingClientRect === "function"
+              ? target.getBoundingClientRect()
+              : { x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, bottom: 100, right: 100 };
+            this._cb([{
+              target,
+              isIntersecting: true,
+              intersectionRatio: 1,
+              boundingClientRect: rect,
+              intersectionRect: rect,
+              rootBounds: { x: 0, y: 0, width: innerWidthVal, height: innerHeightVal, top: 0, left: 0, bottom: innerHeightVal, right: innerWidthVal },
+              time: performance.now(),
+            }], this);
+          } catch (_) {}
+        });
+      }
+    }
     unobserve() {}
     disconnect() {}
     takeRecords() { return []; }
@@ -2672,6 +2949,12 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
 
   // ---- Wire up Document & Window globals ----
   const document = wrapNode(0);
+  document.fonts = Object.assign(new EventTarget(), {
+    status: "loaded",
+    ready: Promise.resolve(),
+    check: () => true,
+    load: () => Promise.resolve([]),
+  });
   const windowTarget = new EventTarget();
 
   Object.assign(globalThis, {
@@ -2821,6 +3104,14 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     RTCSessionDescription,
     RTCIceCandidate,
     HTMLTemplateElement,
+    ShadowRoot,
+    ReadableStream,
+    WritableStream,
+    TransformStream,
+    FileReader,
+    CustomElementRegistry,
+    customElements,
+    visualViewport,
     Document,
     HTMLDocument,
     Window,

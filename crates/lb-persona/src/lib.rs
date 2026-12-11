@@ -342,6 +342,69 @@ Firefox/128.0"
         validate::validate(self)
     }
 
+    /// Return a cloned persona adapted to `locale` (e.g. `"de-AT"`, `"cs-CZ"`,
+    /// `"fr-FR"`, `"es"`, `"it"`, `"da-DK"`) with matching `Accept-Language`,
+    /// `navigator.languages`, and IANA timezone so HTTP headers and JS `Intl`
+    /// never contradict each other.
+    pub fn with_locale(&self, locale: &str) -> Self {
+        let norm = locale.trim().replace('_', "-").to_ascii_lowercase();
+        let (lang, base, tz, offset_min): (&str, &str, &str, i32) = match norm.as_str() {
+            "cs" | "cz" | "cs-cz" => ("cs-CZ", "cs", "Europe/Prague", -60),
+            "sk" | "sk-sk" => ("sk-SK", "sk", "Europe/Bratislava", -60),
+            "de" | "de-de" => ("de-DE", "de", "Europe/Berlin", -60),
+            "at" | "de-at" => ("de-AT", "de", "Europe/Vienna", -60),
+            "ch" | "de-ch" => ("de-CH", "de", "Europe/Zurich", -60),
+            "fr" | "fr-fr" => ("fr-FR", "fr", "Europe/Paris", -60),
+            "it" | "it-it" => ("it-IT", "it", "Europe/Rome", -60),
+            "es" | "es-es" => ("es-ES", "es", "Europe/Madrid", -60),
+            "pt" | "pt-pt" => ("pt-PT", "pt", "Europe/Lisbon", 0),
+            "pl" | "pl-pl" => ("pl-PL", "pl", "Europe/Warsaw", -60),
+            "hu" | "hu-hu" => ("hu-HU", "hu", "Europe/Budapest", -60),
+            "da" | "dk" | "da-dk" => ("da-DK", "da", "Europe/Copenhagen", -60),
+            "nl" | "nl-nl" => ("nl-NL", "nl", "Europe/Amsterdam", -60),
+            "be" | "nl-be" => ("nl-BE", "nl", "Europe/Brussels", -60),
+            "sv" | "se" | "sv-se" => ("sv-SE", "sv", "Europe/Stockholm", -60),
+            "nb" | "no" | "nb-no" => ("nb-NO", "nb", "Europe/Oslo", -60),
+            "fi" | "fi-fi" => ("fi-FI", "fi", "Europe/Helsinki", -120),
+            "ro" | "ro-ro" => ("ro-RO", "ro", "Europe/Bucharest", -120),
+            "bg" | "bg-bg" => ("bg-BG", "bg", "Europe/Sofia", -120),
+            "lt" | "lt-lt" => ("lt-LT", "lt", "Europe/Vilnius", -120),
+            "sl" | "si" | "sl-si" => ("sl-SI", "sl", "Europe/Ljubljana", -60),
+            "sq" | "al" | "sq-al" => ("sq-AL", "sq", "Europe/Tirane", -60),
+            "gb" | "uk" | "en-gb" => ("en-GB", "en", "Europe/London", 0),
+            "ie" | "en-ie" => ("en-IE", "en", "Europe/Dublin", 0),
+            "us" | "en-us" | "en" => ("en-US", "en", "America/New_York", 300),
+            _ => {
+                let mut cloned = self.clone();
+                if !locale.trim().is_empty() {
+                    let clean = locale.trim().replace('_', "-");
+                    let short = clean.split('-').next().unwrap_or("en").to_owned();
+                    cloned.accept_language = format!("{clean},{short};q=0.9,en;q=0.8");
+                    cloned.locale.language = clean.clone();
+                    cloned.locale.languages = vec![clean, short, "en".to_owned()];
+                }
+                return cloned;
+            }
+        };
+        let mut cloned = self.clone();
+        cloned.accept_language = if base == "en" {
+            format!("{lang},en;q=0.9")
+        } else {
+            format!("{lang},{base};q=0.9,en;q=0.8")
+        };
+        cloned.locale = LocaleConfig {
+            language: lang.to_owned(),
+            languages: if base == "en" {
+                vec![lang.to_owned(), "en".to_owned()]
+            } else {
+                vec![lang.to_owned(), base.to_owned(), "en".to_owned()]
+            },
+            timezone: tz.to_owned(),
+            timezone_offset_minutes: offset_min,
+        };
+        cloned
+    }
+
     /// The operating system the `user_agent` claims, or `None` if the string
     /// names none we know (Android and iOS are not supported personas).
     pub fn ua_os(&self) -> Option<OsFamily> {
@@ -516,5 +579,20 @@ mod tests {
             assert_eq!(o.as_str().parse::<OsFamily>(), Ok(o));
         }
         assert!("beos".parse::<OsFamily>().is_err());
+    }
+
+    #[test]
+    fn with_locale_produces_valid_consistent_personas() {
+        let base = Persona::default_chrome();
+        for loc in ["cs-CZ", "de-AT", "fr-FR", "it-IT", "da-DK", "en-GB"] {
+            let derived = base.with_locale(loc);
+            assert!(
+                derived.validate().is_ok(),
+                "with_locale({loc}) failed validation: {:?}",
+                derived.validate()
+            );
+            assert!(derived.accept_language.starts_with(loc));
+            assert_eq!(derived.locale.language, loc);
+        }
     }
 }

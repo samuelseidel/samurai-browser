@@ -17,8 +17,62 @@ use lb_net::fetch::{NetContext, Request, Response};
 use lb_paint::wireframe::{WireframeOptions, render_wireframe_png};
 use lb_persona::Persona;
 use lb_webapi::{BOOTSTRAP_FN, ConsoleMessage, FetchOutcome, PendingFetch, WebRuntime};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
+
+/// A captured background `fetch()` / `XMLHttpRequest` response matching
+/// [`PageOptions::capture_response_patterns`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturedResponse {
+    pub url: String,
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub body: String,
+}
+
+/// Detect common WAF / anti-bot / block responses so crawlers can fail fast
+/// without burning V8 budget on challenge pages.
+pub fn detect_block_page(status: u16, body: &str) -> Option<&'static str> {
+    if status == 429 {
+        return Some("rate_limit");
+    }
+    let prefix_len = body.len().min(65_536);
+    let mut end = prefix_len;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower = body[..end].to_ascii_lowercase();
+    if lower.contains("<title>just a moment")
+        || lower.contains("cf-browser-verification")
+        || lower.contains("challenges.cloudflare.com")
+        || lower.contains("_cf_chl_opt")
+        || lower.contains("attention required! | cloudflare")
+        || lower.contains("sorry, you have been blocked")
+    {
+        return Some("cloudflare");
+    }
+    if lower.contains("geo.captcha-delivery.com") || (lower.contains("datadome") && status == 403) {
+        return Some("datadome");
+    }
+    if lower.contains("perimeterx")
+        || lower.contains("px-captcha")
+        || (status == 403 && lower.contains("access to this page has been denied"))
+    {
+        return Some("perimeterx");
+    }
+    if status == 202 && lower.contains("awswafcookiedomainlist") {
+        return Some("aws_waf");
+    }
+    if status == 403 && lower.contains("the request could not be satisfied") {
+        return Some("cloudfront_403");
+    }
+    if status == 403 && body.len() < 8192 {
+        return Some("http_403");
+    }
+    None
+}
 
 /// Errors returned while loading or running a page.
 #[derive(Debug, thiserror::Error)]
@@ -36,7 +90,7 @@ pub struct PageOptions {
     pub execute_scripts: bool,
     /// Extra time to keep pumping the event loop after `load` settles.
     pub wait_after_load: Duration,
-    /// Hard upper bound on total event loop wall time.
+    /// Hard upper bound on total page load + script + event loop wall time.
     pub max_event_loop_time: Duration,
     /// Hard cap on timer firings to prevent infinite `setInterval` hangs.
     pub max_timer_ticks: usize,
@@ -46,6 +100,18 @@ pub struct PageOptions {
     pub eval_after_load: Option<String>,
     /// Skip known third-party analytics, ad, and consent-tracker hosts to speed up crawls.
     pub block_trackers: bool,
+    /// Skip booting V8 if the initial response is already a known WAF/block page (default `true`).
+    pub skip_js_on_block_page: bool,
+    /// HTTP method for the initial navigation request (default `GET`).
+    pub method: Method,
+    /// Optional body for `POST`/`PUT`/etc. navigation requests.
+    pub request_body: Bytes,
+    /// Extra HTTP headers merged onto the initial navigation request.
+    pub extra_headers: Vec<(String, String)>,
+    /// Optional CSS selector to wait for during event-loop settling (up to `max_event_loop_time`).
+    pub wait_for_selector: Option<String>,
+    /// Case-insensitive URL substrings (or `"*"`) for background `fetch()`/`XHR` responses to capture.
+    pub capture_response_patterns: Vec<String>,
 }
 
 impl Default for PageOptions {
@@ -58,6 +124,12 @@ impl Default for PageOptions {
             heap_limit_bytes: 128 * 1024 * 1024,
             eval_after_load: None,
             block_trackers: false,
+            skip_js_on_block_page: true,
+            method: Method::GET,
+            request_body: Bytes::new(),
+            extra_headers: Vec::new(),
+            wait_for_selector: None,
+            capture_response_patterns: Vec::new(),
         }
     }
 }
@@ -73,6 +145,8 @@ pub struct PageResult {
     pub script_errors: Vec<String>,
     pub scripts_executed: usize,
     pub fetches_completed: usize,
+    pub captured_responses: Vec<CapturedResponse>,
+    pub block_type: Option<&'static str>,
 }
 
 /// Live browsing context holding the current DOM and JS realm.
@@ -86,6 +160,8 @@ pub struct Page {
     pub script_errors: Vec<String>,
     pub scripts_executed: usize,
     pub fetches_completed: usize,
+    pub captured_responses: Vec<CapturedResponse>,
+    pub block_type: Option<&'static str>,
     realm: Option<<DefaultEngine as JsEngine>::Realm>,
     runtime: Option<Rc<RefCell<WebRuntime>>>,
     executed_scripts: HashSet<NodeId>,
@@ -108,6 +184,8 @@ impl Page {
             script_errors: Vec::new(),
             scripts_executed: 0,
             fetches_completed: 0,
+            captured_responses: Vec::new(),
+            block_type: None,
             realm: None,
             runtime: None,
             executed_scripts: HashSet::new(),
@@ -164,6 +242,7 @@ impl Page {
         if self.final_url.as_str() != "about:blank" {
             self.history.push(self.final_url.clone());
         }
+        let deadline = Instant::now() + opts.max_event_loop_time;
         // Drop any previous realm before creating the next one.
         self.realm = None;
         self.runtime = None;
@@ -172,12 +251,39 @@ impl Page {
         self.script_errors.clear();
         self.scripts_executed = 0;
         self.fetches_completed = 0;
+        self.captured_responses.clear();
+        self.block_type = None;
         self.executed_scripts.clear();
 
-        let resp = lb_net::fetch(net, Request::get(url)).await?;
+        let req = Request {
+            method: opts.method.clone(),
+            url,
+            headers: opts.extra_headers.clone(),
+            body: opts.request_body.clone(),
+        };
+        let resp = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            lb_net::fetch(net, req),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(PageError::Net(lb_net::NetError::Connect(
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "navigation timed out after {} ms",
+                            opts.max_event_loop_time.as_millis()
+                        ),
+                    ),
+                )));
+            }
+        };
         let final_url = resp.final_url.clone();
         let is_html = response_is_html(&resp);
         let body_str = String::from_utf8_lossy(&resp.body);
+        self.block_type = detect_block_page(resp.status.as_u16(), &body_str);
         let doc = if is_html {
             Document::parse_html(&body_str)
         } else {
@@ -188,12 +294,17 @@ impl Page {
         self.final_url = final_url.clone();
         self.response = Some(resp);
 
-        if !opts.execute_scripts || !is_html || !lb_js::HAS_JS_ENGINE {
+        if !opts.execute_scripts
+            || !is_html
+            || !lb_js::HAS_JS_ENGINE
+            || (opts.skip_js_on_block_page && self.block_type.is_some())
+            || Instant::now() >= deadline
+        {
             self.pending_storage = Some(carry_storage);
             return Ok(());
         }
 
-        self.boot_realm_and_run(net, final_url, carry_storage, opts)
+        self.boot_realm_and_run(net, final_url, carry_storage, opts, deadline)
             .await
     }
 
@@ -206,6 +317,7 @@ impl Page {
         html: &str,
         opts: &PageOptions,
     ) -> Result<(), PageError> {
+        let deadline = Instant::now() + opts.max_event_loop_time;
         let carry_storage = self.export_storage();
         self.realm = None;
         self.runtime = None;
@@ -214,6 +326,8 @@ impl Page {
         self.script_errors.clear();
         self.scripts_executed = 0;
         self.fetches_completed = 0;
+        self.captured_responses.clear();
+        self.block_type = None;
         self.executed_scripts.clear();
 
         self.document = Rc::new(RefCell::new(Document::parse_html(html)));
@@ -222,7 +336,8 @@ impl Page {
             self.pending_storage = Some(carry_storage);
             return Ok(());
         }
-        self.boot_realm_and_run(net, url, carry_storage, opts).await
+        self.boot_realm_and_run(net, url, carry_storage, opts, deadline)
+            .await
     }
 
     async fn boot_realm_and_run(
@@ -231,6 +346,7 @@ impl Page {
         final_url: Url,
         carry_storage: (BTreeMap<String, String>, BTreeMap<String, String>),
         opts: &PageOptions,
+        deadline: Instant,
     ) -> Result<(), PageError> {
         // Build/reuse cached startup snapshot and spin up a fresh V8 realm.
         let mut engine = make_engine(opts.heap_limit_bytes)?;
@@ -256,14 +372,22 @@ impl Page {
 
         // Run any registered pre-document init scripts (CDP `addScriptToEvaluateOnNewDocument`).
         for script in &self.init_scripts {
-            if let Err(e) = realm.evaluate(script, "samurai://init-script") {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            if let Err(e) = realm.evaluate_with_timeout(
+                script,
+                "samurai://init-script",
+                rem.min(Duration::from_millis(1500)),
+            ) {
                 self.script_errors.push(e.message);
             }
         }
 
         // Collect initial `<script>` elements in document order and prefetch
-        // external `<script src>` in parallel (bounded concurrency) before
-        // executing them strictly in document order.
+        // external `<script src>` in parallel (bounded concurrency & bounded wall time)
+        // before executing them strictly in document order.
         let initial_scripts = collect_document_scripts(&self.document.borrow());
         let prefetch_jobs = collect_prefetch_jobs(
             net,
@@ -272,11 +396,16 @@ impl Page {
             &initial_scripts,
             opts.block_trackers,
         );
-        let prefetched = prefetch_external_scripts(net, &final_url, prefetch_jobs).await;
+        let prefetch_deadline = deadline.min(Instant::now() + Duration::from_millis(3000));
+        let prefetched =
+            prefetch_external_scripts(net, &final_url, prefetch_jobs, prefetch_deadline).await;
         let mut defer_scripts = Vec::new();
 
         for script_id in initial_scripts {
-            let (is_defer, runnable) = classify_script(&self.document.borrow(), script_id);
+            if Instant::now() >= deadline {
+                break;
+            }
+            let (is_defer, runnable, _) = classify_script(&self.document.borrow(), script_id);
             if !runnable {
                 continue;
             }
@@ -290,12 +419,16 @@ impl Page {
                     script_id,
                     Some(&prefetched),
                     opts.block_trackers,
+                    deadline,
                 )
                 .await;
             }
         }
 
         for script_id in defer_scripts {
+            if Instant::now() >= deadline {
+                break;
+            }
             self.run_script_node(
                 net,
                 &mut realm,
@@ -303,23 +436,41 @@ impl Page {
                 script_id,
                 Some(&prefetched),
                 opts.block_trackers,
+                deadline,
             )
             .await;
         }
 
-        // Fire DOMContentLoaded and load events.
-        if let Err(e) = realm.dispatch_event("lifecycle.domContentLoaded", "{}") {
-            self.script_errors.push(e.message);
+        // Fire DOMContentLoaded and load events within the remaining wall budget.
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            if let Err(e) = realm.dispatch_event_with_timeout(
+                "lifecycle.domContentLoaded",
+                "{}",
+                rem.min(Duration::from_millis(1000)),
+            ) {
+                self.script_errors.push(e.message);
+            }
+            realm.perform_microtask_checkpoint();
         }
-        realm.perform_microtask_checkpoint();
 
-        if let Err(e) = realm.dispatch_event("lifecycle.load", "{}") {
-            self.script_errors.push(e.message);
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            if let Err(e) = realm.dispatch_event_with_timeout(
+                "lifecycle.load",
+                "{}",
+                rem.min(Duration::from_millis(1000)),
+            ) {
+                self.script_errors.push(e.message);
+            }
+            realm.perform_microtask_checkpoint();
         }
-        realm.perform_microtask_checkpoint();
 
-        // Pump the event loop until idle or budget exceeded.
-        self.pump_event_loop(net, &mut realm, &runtime, opts).await;
+        // Pump the event loop until idle or overall wall deadline exceeded.
+        if Instant::now() < deadline {
+            self.pump_event_loop(net, &mut realm, &runtime, opts, deadline)
+                .await;
+        }
 
         // Sync JS `document.cookie` writes back into `net.cookies`.
         {
@@ -356,7 +507,7 @@ impl Page {
             self.realm = Some(realm);
             return Err(PageError::Js(JsError::new("no active WebRuntime")));
         };
-        let res = realm.evaluate(source, url);
+        let res = realm.evaluate_with_timeout(source, url, Duration::from_secs(5));
         realm.perform_microtask_checkpoint();
         if pump_ms > 0 {
             let opts = PageOptions {
@@ -364,7 +515,9 @@ impl Page {
                 max_event_loop_time: Duration::from_millis(pump_ms.max(1000)),
                 ..PageOptions::default()
             };
-            self.pump_event_loop(net, &mut realm, &runtime, &opts).await;
+            let deadline = Instant::now() + opts.max_event_loop_time;
+            self.pump_event_loop(net, &mut realm, &runtime, &opts, deadline)
+                .await;
         }
         self.console = runtime.borrow().console.clone();
         self.realm = Some(realm);
@@ -544,28 +697,32 @@ impl Page {
         payload: &str,
         opts: &PageOptions,
     ) -> Result<(), PageError> {
-        let pending_nav =
-            if let (Some(mut realm), Some(runtime)) = (self.realm.take(), self.runtime.clone()) {
-                if let Err(e) = realm.dispatch_event(kind, payload) {
-                    self.script_errors.push(e.message);
+        let pending_nav = if let (Some(mut realm), Some(runtime)) =
+            (self.realm.take(), self.runtime.clone())
+        {
+            if let Err(e) = realm.dispatch_event_with_timeout(kind, payload, Duration::from_secs(2))
+            {
+                self.script_errors.push(e.message);
+            }
+            realm.perform_microtask_checkpoint();
+            let deadline = Instant::now() + opts.max_event_loop_time;
+            self.pump_event_loop(net, &mut realm, &runtime, opts, deadline)
+                .await;
+            let nav = {
+                let mut rt = runtime.borrow_mut();
+                if !rt.set_cookie_headers.is_empty() {
+                    let hdrs = std::mem::take(&mut rt.set_cookie_headers);
+                    net.cookies.store_response(&rt.url, &hdrs);
                 }
-                realm.perform_microtask_checkpoint();
-                self.pump_event_loop(net, &mut realm, &runtime, opts).await;
-                let nav = {
-                    let mut rt = runtime.borrow_mut();
-                    if !rt.set_cookie_headers.is_empty() {
-                        let hdrs = std::mem::take(&mut rt.set_cookie_headers);
-                        net.cookies.store_response(&rt.url, &hdrs);
-                    }
-                    self.console = rt.console.clone();
-                    self.final_url = rt.url.clone();
-                    rt.pending_navigation.take()
-                };
-                self.realm = Some(realm);
-                nav
-            } else {
-                None
+                self.console = rt.console.clone();
+                self.final_url = rt.url.clone();
+                rt.pending_navigation.take()
             };
+            self.realm = Some(realm);
+            nav
+        } else {
+            None
+        };
 
         if let Some(next_str) = pending_nav
             && let Ok(next_url) = self.final_url.join(&next_str)
@@ -576,6 +733,7 @@ impl Page {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_script_node(
         &mut self,
         net: &mut NetContext,
@@ -584,15 +742,20 @@ impl Page {
         script_id: NodeId,
         prefetched: Option<&HashMap<NodeId, Result<Response, String>>>,
         block_trackers: bool,
+        deadline: Instant,
     ) {
+        if Instant::now() >= deadline {
+            return;
+        }
         if !self.executed_scripts.insert(script_id) {
             return;
         }
-        let (src_attr, inline_code) = {
+        let (src_attr, inline_code, is_module) = {
             let doc = self.document.borrow();
             let src = doc.get_attribute(script_id, "src").map(ToOwned::to_owned);
             let inline = doc.text_content(script_id);
-            (src, inline)
+            let (_, _, is_mod) = classify_script(&doc, script_id);
+            (src, inline, is_mod)
         };
 
         let (code, script_url, is_external) = if let Some(src) = src_attr {
@@ -615,14 +778,21 @@ impl Page {
             let fetched = if let Some(Some(cached)) = prefetched.map(|m| m.get(&script_id)) {
                 cached.clone()
             } else {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem < Duration::from_millis(200) {
+                    return;
+                }
                 let mut req = Request::get(resolved.clone());
                 req.headers
                     .push(("Referer".into(), base.as_str().to_owned()));
                 req.headers.push(("Sec-Fetch-Dest".into(), "script".into()));
                 req.headers
                     .push(("Sec-Fetch-Mode".into(), "no-cors".into()));
-                match tokio::time::timeout(Duration::from_millis(2500), lb_net::fetch(net, req))
-                    .await
+                match tokio::time::timeout(
+                    rem.min(Duration::from_millis(1800)),
+                    lb_net::fetch(net, req),
+                )
+                .await
                 {
                     Ok(Ok(r)) => Ok(r),
                     Ok(Err(e)) => Err(e.to_string()),
@@ -668,22 +838,37 @@ impl Page {
             (inline_code, runtime.borrow().url.as_str().to_owned(), false)
         };
 
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        let script_budget = rem.min(Duration::from_millis(1500));
+
         let _ = realm.dispatch_event(
             "script.setCurrent",
             &json!({ "id": script_id.0 }).to_string(),
         );
         self.scripts_executed += 1;
-        if let Err(e) = realm.evaluate(&code, &script_url) {
+        let eval_res = if is_module {
+            realm.evaluate_module_with_timeout(&code, &script_url, script_budget)
+        } else {
+            realm.evaluate_with_timeout(&code, &script_url, script_budget)
+        };
+        if let Err(e) = eval_res {
             tracing::debug!(url = %script_url, error = %e.message, "script error");
             self.script_errors.push(e.message);
         }
         let _ = realm.dispatch_event("script.setCurrent", &json!({ "id": null }).to_string());
         realm.perform_microtask_checkpoint();
 
-        if is_external {
-            let _ = realm.dispatch_event(
+        if is_external && Instant::now() < deadline {
+            let rem_load = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500));
+            let _ = realm.dispatch_event_with_timeout(
                 "script.fireEvent",
                 &json!({ "id": script_id.0, "event": "load" }).to_string(),
+                rem_load,
             );
             realm.perform_microtask_checkpoint();
         }
@@ -695,10 +880,10 @@ impl Page {
         realm: &mut <DefaultEngine as JsEngine>::Realm,
         runtime: &Rc<RefCell<WebRuntime>>,
         opts: &PageOptions,
+        deadline: Instant,
     ) {
         let start = Instant::now();
-        let deadline = start + opts.max_event_loop_time;
-        let wait_until = start + opts.wait_after_load;
+        let wait_until = (start + opts.wait_after_load).min(deadline);
         let mut timer_ticks = 0usize;
         let mut idle_timer_ticks = 0usize;
         let mut last_dom_ver = self.document.borrow().mutation_version;
@@ -725,9 +910,13 @@ impl Page {
                     &dyn_scripts,
                     opts.block_trackers,
                 );
-                let prefetched = prefetch_external_scripts(net, &base_url, jobs).await;
+                let pf_deadline = deadline.min(Instant::now() + Duration::from_millis(2500));
+                let prefetched = prefetch_external_scripts(net, &base_url, jobs, pf_deadline).await;
                 for script_id in dyn_scripts {
-                    let (_, runnable) = classify_script(&self.document.borrow(), script_id);
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    let (_, runnable, _) = classify_script(&self.document.borrow(), script_id);
                     if runnable {
                         self.run_script_node(
                             net,
@@ -736,14 +925,12 @@ impl Page {
                             script_id,
                             Some(&prefetched),
                             opts.block_trackers,
+                            deadline,
                         )
                         .await;
                         did_work = true;
                         last_activity = Instant::now();
                         idle_timer_ticks = 0;
-                    }
-                    if Instant::now() >= deadline {
-                        return;
                     }
                 }
             }
@@ -755,19 +942,45 @@ impl Page {
             };
             if !fetch_batch.is_empty() {
                 did_work = true;
-                let outcomes =
-                    execute_subfetches_parallel(net, runtime, fetch_batch, opts.block_trackers)
-                        .await;
+                let outcomes = execute_subfetches_parallel(
+                    net,
+                    runtime,
+                    fetch_batch,
+                    opts.block_trackers,
+                    deadline,
+                )
+                .await;
                 for outcome in outcomes {
                     self.fetches_completed += 1;
+                    if !opts.capture_response_patterns.is_empty()
+                        && outcome.error.is_none()
+                        && matches_capture_patterns(&outcome.url, &opts.capture_response_patterns)
+                    {
+                        let content_type = outcome
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.clone());
+                        self.captured_responses.push(CapturedResponse {
+                            url: outcome.url.clone(),
+                            status: outcome.status,
+                            content_type,
+                            body: outcome.body.clone(),
+                        });
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return;
+                    }
                     let payload = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
-                    if let Err(e) = realm.dispatch_event("net.fetchResolve", &payload) {
+                    if let Err(e) = realm.dispatch_event_with_timeout(
+                        "net.fetchResolve",
+                        &payload,
+                        rem.min(Duration::from_millis(1000)),
+                    ) {
                         self.script_errors.push(e.message);
                     }
                     realm.perform_microtask_checkpoint();
-                    if Instant::now() >= deadline {
-                        return;
-                    }
                 }
                 last_activity = Instant::now();
                 idle_timer_ticks = 0;
@@ -775,6 +988,10 @@ impl Page {
 
             // 3. Fire all due timers.
             while timer_ticks < opts.max_timer_ticks {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return;
+                }
                 let timer_id = runtime.borrow_mut().pop_due_timer(Instant::now());
                 let Some(timer_id) = timer_id else {
                     break;
@@ -786,9 +1003,11 @@ impl Page {
                     let rt = runtime.borrow();
                     (rt.pending_fetches.len(), rt.pending_dynamic_scripts.len())
                 };
-                if let Err(e) =
-                    realm.dispatch_event("timer.fire", &json!({ "id": timer_id }).to_string())
-                {
+                if let Err(e) = realm.dispatch_event_with_timeout(
+                    "timer.fire",
+                    &json!({ "id": timer_id }).to_string(),
+                    rem.min(Duration::from_millis(800)),
+                ) {
                     self.script_errors.push(e.message);
                 }
                 realm.perform_microtask_checkpoint();
@@ -803,9 +1022,6 @@ impl Page {
                 } else {
                     idle_timer_ticks += 1;
                 }
-                if Instant::now() >= deadline {
-                    return;
-                }
             }
 
             let cur_dom_ver = self.document.borrow().mutation_version;
@@ -819,15 +1035,29 @@ impl Page {
                 continue;
             }
 
-            // 4. Decide whether to wait for an upcoming short one-shot timer or `wait_after_load`.
+            // Check optional `wait_for_selector` condition.
+            let waiting_for_sel = match &opts.wait_for_selector {
+                Some(sel) => {
+                    let doc = self.document.borrow();
+                    doc.query_selector(doc.root(), sel).ok().flatten().is_none()
+                }
+                None => false,
+            };
+
+            // 4. Decide whether to wait for an upcoming short one-shot timer, `wait_for_selector`, or `wait_after_load`.
             let now = Instant::now();
             let next_oneshot = runtime.borrow().next_timer_due(false);
             let next_any = runtime.borrow().next_timer_due(true);
 
-            // Wait for immediate hydration timers (<= 120 ms) while network/DOM activity
-            // is still fresh (< 300 ms) and we haven't spun on no-op heartbeat timers,
-            // OR honor an explicit `--wait-ms` window.
-            let target_wake = if now < wait_until {
+            let target_wake = if waiting_for_sel && now < deadline {
+                Some(
+                    next_any
+                        .map_or(now + Duration::from_millis(50), |t| {
+                            t.min(now + Duration::from_millis(100))
+                        })
+                        .min(deadline),
+                )
+            } else if now < wait_until {
                 Some(
                     next_any
                         .map_or(wait_until, |t| t.min(wait_until))
@@ -902,6 +1132,8 @@ pub async fn navigate(
         script_errors: page.script_errors,
         scripts_executed: page.scripts_executed,
         fetches_completed: page.fetches_completed,
+        captured_responses: page.captured_responses,
+        block_type: page.block_type,
     })
 }
 
@@ -942,12 +1174,14 @@ fn collect_document_scripts(doc: &Document) -> Vec<NodeId> {
     doc.get_elements_by_tag_name(doc.root(), "script")
 }
 
-/// Returns `(is_defer, should_execute)`.
-fn classify_script(doc: &Document, id: NodeId) -> (bool, bool) {
-    let is_defer = doc.has_attribute(id, "defer");
+/// Returns `(is_defer, should_execute, is_module)`.
+fn classify_script(doc: &Document, id: NodeId) -> (bool, bool, bool) {
     let ty = doc
         .get_attribute(id, "type")
         .map(|s| s.trim().to_ascii_lowercase());
+    let is_module = ty.as_deref() == Some("module");
+    // Per HTML spec, `<script type="module">` is deferred by default.
+    let is_defer = is_module || doc.has_attribute(id, "defer");
     let runnable = match ty.as_deref() {
         None | Some("") => true,
         Some(
@@ -960,7 +1194,14 @@ fn classify_script(doc: &Document, id: NodeId) -> (bool, bool) {
         ) => true,
         Some(_) => false,
     };
-    (is_defer, runnable)
+    (is_defer, runnable, is_module)
+}
+
+fn matches_capture_patterns(url: &str, patterns: &[String]) -> bool {
+    let lower = url.to_ascii_lowercase();
+    patterns
+        .iter()
+        .any(|p| p == "*" || lower.contains(&p.to_ascii_lowercase()))
 }
 
 fn collect_prefetch_jobs(
@@ -972,7 +1213,7 @@ fn collect_prefetch_jobs(
 ) -> Vec<(NodeId, Url, Option<String>)> {
     let mut jobs = Vec::new();
     for &id in scripts {
-        let (_, runnable) = classify_script(doc, id);
+        let (_, runnable, _) = classify_script(doc, id);
         if !runnable {
             continue;
         }
@@ -990,6 +1231,9 @@ fn collect_prefetch_jobs(
         }
         let cookie_hdr = net.cookies.header_for(&resolved);
         jobs.push((id, resolved, cookie_hdr));
+        if jobs.len() >= 40 {
+            break;
+        }
     }
     jobs
 }
@@ -998,8 +1242,9 @@ async fn prefetch_external_scripts(
     net: &mut NetContext,
     base_url: &Url,
     jobs: Vec<(NodeId, Url, Option<String>)>,
+    prefetch_deadline: Instant,
 ) -> HashMap<NodeId, Result<Response, String>> {
-    if jobs.is_empty() {
+    if jobs.is_empty() || Instant::now() >= prefetch_deadline {
         return HashMap::new();
     }
 
@@ -1010,7 +1255,18 @@ async fn prefetch_external_scripts(
         let base_str = base_url.as_str().to_owned();
         let sem = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await;
+            let rem = prefetch_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return (id, Err("script prefetch budget exhausted".into()));
+            }
+            let _permit = match tokio::time::timeout(rem, sem.acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                _ => return (id, Err("script prefetch budget exhausted".into())),
+            };
+            let rem = prefetch_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return (id, Err("script prefetch budget exhausted".into()));
+            }
             let out = match sub_res {
                 Ok(mut sub) => {
                     let mut req = Request::get(url);
@@ -1022,7 +1278,7 @@ async fn prefetch_external_scripts(
                         req.headers.push(("Cookie".into(), c));
                     }
                     match tokio::time::timeout(
-                        Duration::from_millis(1800),
+                        rem.min(Duration::from_millis(1800)),
                         lb_net::fetch(&mut sub, req),
                     )
                     .await
@@ -1039,20 +1295,24 @@ async fn prefetch_external_scripts(
     }
 
     let mut map = HashMap::with_capacity(handles.len());
+    let deadline_tokio = tokio::time::Instant::from_std(prefetch_deadline);
     for h in handles {
-        if let Ok((id, res)) = h.await {
-            if let Ok(ref resp) = res {
-                let set_cookies: Vec<String> = resp
-                    .headers
-                    .iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                if !set_cookies.is_empty() {
-                    net.cookies.store_response(&resp.final_url, &set_cookies);
+        match tokio::time::timeout_at(deadline_tokio, h).await {
+            Ok(Ok((id, res))) => {
+                if let Ok(ref resp) = res {
+                    let set_cookies: Vec<String> = resp
+                        .headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                        .map(|(_, v)| v.clone())
+                        .collect();
+                    if !set_cookies.is_empty() {
+                        net.cookies.store_response(&resp.final_url, &set_cookies);
+                    }
                 }
+                map.insert(id, res);
             }
-            map.insert(id, res);
+            _ => break,
         }
     }
     map
@@ -1133,10 +1393,45 @@ fn is_tracker_url(url: &Url) -> bool {
         "bugsnag.com",
         "rollbar.com",
         "hubspot.com",
+        "hs-scripts.com",
         "intercom.io",
         "zendesk.com",
         "crisp.chat",
         "livechatinc.com",
+        "adsafeprotected.com",
+        "doubleverify.com",
+        "segment.io",
+        "trustpilot.com",
+        "adocean.pl",
+        "imrworldwide.com",
+        "ioam.de",
+        "infonline.de",
+        "stroeerdigitalmedia.de",
+        "adscale.de",
+        "teads.tv",
+        "indexww.com",
+        "33across.com",
+        "bidswitch.net",
+        "lijit.com",
+        "contextweb.com",
+        "quantcount.com",
+        "permutive.com",
+        "branch.io",
+        "appsflyer.com",
+        "adjust.com",
+        "onesignal.com",
+        "braze.com",
+        "vwo.com",
+        "abtasty.com",
+        "kameleoon.eu",
+        "contentsquare.net",
+        "mouseflow.com",
+        "crazyegg.com",
+        "yandex.ru",
+        "vk.com",
+        "snapchat.com",
+        "linkedin.com",
+        "pinimg.com",
     ];
     TRACKER_SUFFIXES
         .iter()
@@ -1150,6 +1445,7 @@ async fn execute_subfetches_parallel(
     runtime: &Rc<RefCell<WebRuntime>>,
     batch: Vec<PendingFetch>,
     block_trackers: bool,
+    deadline: Instant,
 ) -> Vec<FetchOutcome> {
     let base = runtime.borrow().url.clone();
     let sem = Arc::new(tokio::sync::Semaphore::new(12));
@@ -1217,11 +1513,25 @@ async fn execute_subfetches_parallel(
         let sem = Arc::clone(&sem);
         let fetch_id = pending.id;
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return (idx, fetch_id, parsed, Err("fetch budget exhausted".into()));
+            }
+            let _permit = match tokio::time::timeout(rem, sem.acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                _ => return (idx, fetch_id, parsed, Err("fetch budget exhausted".into())),
+            };
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return (idx, fetch_id, parsed, Err("fetch budget exhausted".into()));
+            }
             let resp_res = match sub_res {
                 Ok(mut sub) => {
-                    match tokio::time::timeout(Duration::from_secs(4), lb_net::fetch(&mut sub, req))
-                        .await
+                    match tokio::time::timeout(
+                        rem.min(Duration::from_secs(4)),
+                        lb_net::fetch(&mut sub, req),
+                    )
+                    .await
                     {
                         Ok(Ok(r)) => Ok(r),
                         Ok(Err(e)) => Err(e.to_string()),
@@ -1235,8 +1545,13 @@ async fn execute_subfetches_parallel(
     }
 
     let mut any_cookies = false;
+    let deadline_tokio = tokio::time::Instant::from_std(deadline);
     for h in handles {
-        if let Ok((idx, fetch_id, parsed, res)) = h.await {
+        let Ok(Ok((idx, fetch_id, parsed, res))) = tokio::time::timeout_at(deadline_tokio, h).await
+        else {
+            break;
+        };
+        {
             let outcome = match res {
                 Ok(resp) => {
                     let set_cookies: Vec<String> = resp
