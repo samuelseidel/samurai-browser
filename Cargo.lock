@@ -1155,17 +1155,49 @@ dependencies = [
 ]
 
 [[package]]
-name = "lb-behavior"
-version = "0.1.2"
-
-[[package]]
-name = "lb-cdp"
-version = "0.1.2"
+name = "lb-agent"
+version = "0.2.0"
 dependencies = [
+ "lb-ax",
  "lb-dom",
  "lb-js",
  "lb-net",
  "lb-page",
+ "lb-paint",
+ "lb-persona",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "lb-ax"
+version = "0.2.0"
+dependencies = [
+ "lb-css",
+ "lb-dom",
+ "lb-layout",
+ "lb-persona",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lb-behavior"
+version = "0.2.0"
+
+[[package]]
+name = "lb-cdp"
+version = "0.2.0"
+dependencies = [
+ "lb-agent",
+ "lb-ax",
+ "lb-dom",
+ "lb-js",
+ "lb-net",
+ "lb-page",
+ "lb-paint",
  "lb-persona",
  "serde",
  "serde_json",
@@ -1176,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "lb-css"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "cssparser",
  "lb-dom",
@@ -1184,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "lb-dom"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "html5ever",
  "markup5ever",
@@ -1192,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "lb-fptest"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "clap",
  "hex",
@@ -1209,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "lb-js"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "lb-persona",
  "serde_json",
@@ -1218,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "lb-layout"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "lb-css",
  "lb-dom",
@@ -1228,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "lb-net"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "boring",
  "boring-sys",
@@ -1260,13 +1292,16 @@ dependencies = [
 
 [[package]]
 name = "lb-page"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "http",
+ "lb-ax",
  "lb-dom",
  "lb-js",
+ "lb-layout",
  "lb-net",
+ "lb-paint",
  "lb-persona",
  "lb-webapi",
  "serde_json",
@@ -1278,8 +1313,11 @@ dependencies = [
 
 [[package]]
 name = "lb-paint"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
+ "lb-ax",
+ "lb-dom",
+ "lb-layout",
  "lb-persona",
  "png",
  "tiny-skia",
@@ -1287,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "lb-persona"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1295,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "lb-webapi"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "lb-css",
  "lb-dom",
@@ -1310,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "lb-webidl-gen"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "libc"
@@ -1884,8 +1922,10 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "samurai"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
+ "lb-agent",
+ "lb-ax",
  "lb-cdp",
  "lb-dom",
  "lb-js",
@@ -1894,6 +1934,7 @@ dependencies = [
  "lb-persona",
  "lb-webapi",
  "libc",
+ "serde_json",
  "tokio",
  "url",
 ]

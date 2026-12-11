@@ -8,12 +8,12 @@
   <strong>A razor-thin headless browser written from scratch in Rust.</strong>
 </p>
 
-No GUI. Exposes a core Chrome DevTools Protocol (CDP) WebSocket subset (`Browser`, `Target`, `Page`, `Runtime`, `DOM` — full Playwright `connectOverCDP` domain parity is tracked in M3/M5) alongside a fast native HTTP `POST /render` endpoint. Built for low memory footprint, high throughput, and consistent browser personas — from TCP SYN and TLS ClientHello to HTTP/2 frames, embedded V8 JavaScript execution, lazy layout, and deterministic device surfaces.
+No GUI. Built from scratch in Rust for AI agents, high-throughput automation, and persona fidelity: speaks **native MCP (`samurai mcp`)**, a **stateful Agent Session REST API (`/sessions/*` with `@e1..@eN` refs, hidden-text prompt-injection sanitization, semantic diffs, in-memory checkpoints, and Set-of-Marks wireframe PNGs)**, **Playwright-compatible CDP WebSocket**, and a fast native `POST /render` endpoint — all inside a single `48 MB` binary using `15–25 MB` RAM.
 
 [![CI](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/samuelseidel/samurai-browser/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
-> **Status:** **M1 (BoringSSL TLS/H2 + SOCKS5/HTTP proxies)**, **M1b (TCP/IP stack shaping)**, **M2 core (Arena DOM + `html5ever` + CSS selectors + embedded V8 158 with startup snapshots + Web APIs + event loop)**, **M3 core (lazy CSS cascade + on-demand `taffy` layout + core CDP WebSocket & `samurai serve` `/render` API)**, and **M4 Chrome device fingerprints (Persona v2 + `R01–R10` validation, CPU Canvas 2D, WebGL/WebGL2, `OfflineAudioContext`, persona font metrics, `screen`/`matchMedia`/`Intl`/WebRTC)** are implemented and verified on loopback. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status (`v0.2.0`):** **M1/M1b (BoringSSL TLS/H2 + pooled H2/H1 + SOCKS5/HTTP proxies + TCP SYN shaping + default SSRF guard)**, **M2 (Arena DOM + `html5ever` + embedded V8 158 + snapshots + parallel event loop)**, **M3/Agent Core (`lb-ax` `@eN` accessibility tree & Markdown/diff/sanitizer, `lb-agent` stateful sessions & checkpoints, native `samurai mcp`, `lb-paint` wireframe/Set-of-Marks PNG, Playwright CDP domains)**, and **M4 Chrome device fingerprints (Persona v2 + `R01–R10`, Canvas 2D, WebGL, `OfflineAudioContext`, font metrics, `Intl`/WebRTC)** are implemented and verified. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
@@ -68,7 +68,7 @@ Requires the stable Rust toolchain (`rust-version = 1.88`, edition 2024) and a C
 ```bash
 # Build Chrome family (default)
 cargo build --release
-./target/release/samurai --version        # samurai 0.1.0 (chrome)
+./target/release/samurai --version        # samurai 0.2.0 (chrome)
 
 # Fetch a page, execute V8 JS, and dump post-JS HTML or text
 ./target/release/samurai fetch https://example.com --dump text
@@ -82,12 +82,15 @@ cargo build --release
 # Fetch with a validated Persona v2 JSON file
 ./target/release/samurai fetch https://example.com --persona profiles/personas/chrome_153_win10.json --dump text
 
-# Start the CDP WebSocket + POST /render server
+# Start the native MCP server for AI agents (stdio JSON-RPC 2.0, SSRF-safe by default)
+./target/release/samurai mcp --persona profiles/personas/chrome_153_win10.json
+
+# Start the CDP WebSocket + Agent /sessions/* + POST /render server (SSRF-safe by default)
 ./target/release/samurai serve --host 127.0.0.1 --port 9222 --persona profiles/personas/chrome_153_win10.json
 
 # Build Firefox family
 cargo build --release --no-default-features --features firefox
-./target/release/samurai --version        # samurai 0.1.0 (firefox)
+./target/release/samurai --version        # samurai 0.2.0 (firefox)
 ```
 
 > Both family builds output `./target/release/samurai`. Pass `--target-dir` to keep both side by side. Never pass `--all-features`, because enabling both JS engines in one binary is rejected at compile time.
@@ -139,20 +142,22 @@ sudo cargo test -p lb-net --test tcp_fingerprint -- --nocapture --test-threads=1
 ## Workspace Layout
 
 ```text
-bin/samurai/        CLI binary (`fetch`, `serve`, `tcp-shim`)
+bin/samurai/        CLI binary (`fetch`, `serve`, `mcp`, `tcp-shim`)
 crates/
   lb-persona/       Persona v2 schema, BrowserFamily, R01-R10 consistency validator, SFC32 PRNG
-  lb-net/           BoringSSL TLS, hyper h1, forked h2, cookies, decompression, SOCKS5/HTTP proxies, TCP shaping
+  lb-net/           BoringSSL TLS, pooled H2/H1 + DNS cache, cookies, proxies, TCP shaping, SSRF guard
   lb-fptest/        Test-only ClientHello/JA3/JA4/H2/SYN capture server (never shipped)
   lb-js/            JsEngine trait boundary (V8 158 for chrome, SpiderMonkey stub for firefox)
   lb-dom/           Arena DOM, html5ever tree sink, CSS selectors
-  lb-webapi/        Web APIs: DOM, fetch, XHR, timers, storage, Canvas 2D, WebGL, Web Audio, Intl, WebRTC
+  lb-ax/            Agent accessibility tree (@e1..@eN refs), hidden-text sanitizer, Markdown, semantic diffs
+  lb-agent/         Stateful agent sessions, checkpoints/restore, domain policy, audit traces
+  lb-webapi/        Web APIs: DOM, interactive actions, fetch, XHR, timers, storage, Canvas 2D, WebGL, Audio, Intl, WebRTC
   lb-webidl-gen/    WebIDL -> Rust codegen (planned)
-  lb-page/          Navigation, parallel `<script>` & dynamic chunk loader, HTML event loop
+  lb-page/          Navigation, parallel `<script>` & fetch loader, HTML event loop, interactive DOM actions
   lb-css/           Lazy CSS stylesheet parser & cascade (`cssparser`)
   lb-layout/        On-demand `taffy` layout & persona font metric tables
-  lb-paint/         Lazy CPU Canvas 2D rasterizer (`tiny-skia` + `png` + seeded `Sfc32`)
-  lb-cdp/           Core CDP WebSocket server + `POST /render` HTTP API
+  lb-paint/         Lazy CPU Canvas 2D + wireframe / Set-of-Marks PNG renderer (`tiny-skia` + `png`)
+  lb-cdp/           Playwright-compatible CDP WebSocket server, Agent `/sessions/*` REST API, and `POST /render`
   lb-behavior/      Human input dynamics (M5)
 vendor/h2/          Minimally patched hyperium/h2 for H2 fingerprint control
 profiles/           TLS/H2 (`profiles/tls/`), TCP (`profiles/tcp/`), and Persona v2 (`profiles/personas/`) JSON profiles

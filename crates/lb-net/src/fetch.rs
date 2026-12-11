@@ -130,6 +130,10 @@ pub struct NetContext {
     /// Reuse established HTTP/2 connections across requests to the same origin.
     /// Default `true`. Set to `false` when testing fresh TLS handshakes per request.
     pub pool_connections: bool,
+    /// Block connections to private, loopback, link-local, and cloud-metadata IP
+    /// ranges (SSRF protection). Default `false` on raw `NetContext::new`, enabled
+    /// by default in `samurai serve` and `samurai mcp` unless `--allow-private-net`.
+    pub block_private_net: bool,
     /// Lazily built, then reused for every https request of this context. The
     /// flag records the `danger_accept_invalid_certs` it was built with.
     connector: Option<(bool, Arc<TlsConnector>)>,
@@ -158,6 +162,7 @@ impl NetContext {
             max_body: 32 << 20,
             danger_accept_invalid_certs: false,
             pool_connections: true,
+            block_private_net: false,
             connector: None,
             resolver: None,
             pool: Arc::new(Mutex::new(SharedPool::default())),
@@ -183,6 +188,7 @@ impl NetContext {
             max_body: self.max_body,
             danger_accept_invalid_certs: self.danger_accept_invalid_certs,
             pool_connections: self.pool_connections,
+            block_private_net: self.block_private_net,
             connector: self.connector.clone(),
             resolver: self.resolver.clone(),
             pool: Arc::clone(&self.pool),
@@ -292,7 +298,27 @@ impl NetContext {
 
     /// Resolve and connect, trying each address in turn.
     async fn connect_tcp(&mut self, host: &str, port: u16) -> Result<TcpStream, NetError> {
+        self.connect_tcp_inner(host, port, self.block_private_net)
+            .await
+    }
+
+    async fn connect_tcp_inner(
+        &mut self,
+        host: &str,
+        port: u16,
+        check_ssrf: bool,
+    ) -> Result<TcpStream, NetError> {
         let addrs = self.resolve(host, port).await?;
+        if check_ssrf {
+            for addr in &addrs {
+                if is_private_or_special_ip(addr.ip()) {
+                    return Err(NetError::BlockedPrivateAddress {
+                        host: host.to_owned(),
+                        ip: addr.ip().to_string(),
+                    });
+                }
+            }
+        }
         let mut last = None;
         for addr in addrs {
             let connect = tcpfp::connect(addr, self.tcp_profile.as_deref());
@@ -511,8 +537,32 @@ async fn fetch_once(
     } else {
         None
     };
+    // When SSRF protection is enabled and a proxy is configured, validate the
+    // target host's IP before connecting to the proxy (so literal private IPs
+    // or local hostnames like `localhost` cannot tunnel through the proxy).
+    if ctx.block_private_net && ctx.proxy.is_some() {
+        let lower = bare_host.to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".internal") {
+            return Err(NetError::BlockedPrivateAddress {
+                host: bare_host.to_owned(),
+                ip: "localhost/internal".into(),
+            });
+        }
+        if let Ok(ip) = bare_host.parse::<IpAddr>()
+            && is_private_or_special_ip(ip)
+        {
+            return Err(NetError::BlockedPrivateAddress {
+                host: bare_host.to_owned(),
+                ip: ip.to_string(),
+            });
+        }
+    }
+
     let tcp = if let Some(proxy_cfg) = ctx.proxy.clone() {
-        let mut s = ctx.connect_tcp(&proxy_cfg.host, proxy_cfg.port).await?;
+        // The configured proxy itself may live on localhost or a private container network.
+        let mut s = ctx
+            .connect_tcp_inner(&proxy_cfg.host, proxy_cfg.port, false)
+            .await?;
         proxy::handshake(&mut s, &proxy_cfg, bare_host, port).await?;
         s
     } else {
@@ -708,6 +758,38 @@ fn redirected_request(prev: &Request, status: StatusCode, next: Url) -> Request 
         } else {
             prev.body.clone()
         },
+    }
+}
+
+/// Returns `true` if `ip` is loopback, RFC1918 private, link-local / cloud
+/// metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), unspecified,
+/// multicast, unique-local IPv6 (`fc00::/7`), or an IPv4-mapped IPv6 address
+/// pointing at any of the above.
+pub fn is_private_or_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (18..=19).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_special_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link local
+        }
     }
 }
 
@@ -1123,5 +1205,44 @@ Content-Length: 0\r\nConnection: close\r\n\r\n"
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(&resp.body[..], b"secure");
         assert_eq!(resp.version, HttpVersion::Http1);
+    }
+
+    #[test]
+    fn ssrf_ip_classifier_blocks_private_loopback_and_metadata() {
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.5",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_private_or_special_ip(ip), "expected {blocked} blocked");
+        }
+        for public in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:2800:220:1::"] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_private_or_special_ip(ip), "expected {public} allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn block_private_net_refuses_loopback_fetch() {
+        let (base, _seen) = serve_http().await;
+        let mut ctx = chrome_ctx();
+        ctx.block_private_net = true;
+        let err = fetch(&mut ctx, Request::get(url(&format!("{base}/"))))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NetError::BlockedPrivateAddress { .. }),
+            "expected BlockedPrivateAddress, got {err}"
+        );
     }
 }

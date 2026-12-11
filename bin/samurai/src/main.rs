@@ -2,6 +2,8 @@
 //!   cargo build --release                                            # chrome
 //!   cargo build --release --no-default-features --features firefox  # firefox
 
+mod mcp;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lb_agent::AgentConfig;
 use lb_cdp::{Server, ServerConfig};
 use lb_net::fetch::{NetContext, Request};
 use lb_net::{ClientHelloProfile, HttpVersion};
@@ -22,6 +25,7 @@ USAGE:
   samurai --version
   samurai fetch <url> [OPTIONS]
   samurai serve [OPTIONS]
+  samurai mcp [OPTIONS]
   samurai tcp-shim [--queue N] [--tcp-dir DIR] [--no-rules]   (Linux, root)
 
 FETCH OPTIONS:
@@ -45,12 +49,23 @@ FETCH OPTIONS:
 
 SERVE OPTIONS:
   --host ADDR            bind address (default: 127.0.0.1)
-  --port N               listen port for CDP WebSocket & POST /render (default: 9222)
+  --port N               listen port for CDP WS, Agent /sessions & POST /render (default: 9222)
   --concurrency N        max concurrent V8 render workers (default: 8)
   --proxy URL            default outbound proxy (socks5://, socks5h://, or http://)
   --persona NAME|PATH    chrome | firefox | PATH.json (default: compiled family)
   --profiles-dir DIR     TLS profiles directory
   --tcp-profile NAME     shape TCP SYN for all server requests (persona | off | id)
+  --allow-private-net    allow requests to loopback/RFC1918/metadata IPs (blocked by default for SSRF safety)
+  --insecure             accept invalid certificates
+
+MCP OPTIONS (stdio Model Context Protocol server for AI agents):
+  --proxy URL            outbound proxy (socks5://, socks5h://, or http://)
+  --persona NAME|PATH    chrome | firefox | PATH.json (default: compiled family)
+  --profiles-dir DIR     TLS profiles directory
+  --tcp-profile NAME     shape TCP SYN (persona | off | id)
+  --allow-domain DOMAIN  restrict navigation to DOMAIN (repeatable)
+  --deny-domain DOMAIN   block navigation to DOMAIN (repeatable)
+  --allow-private-net    allow loopback/RFC1918/metadata IPs (blocked by default)
   --insecure             accept invalid certificates
 
 TCP-SHIM OPTIONS:
@@ -97,6 +112,19 @@ struct ServeArgs {
     persona: Option<String>,
     profiles_dir: Option<PathBuf>,
     tcp_profile: Option<String>,
+    allow_private_net: bool,
+    insecure: bool,
+}
+
+#[derive(Debug)]
+struct McpArgs {
+    proxy: Option<String>,
+    persona: Option<String>,
+    profiles_dir: Option<PathBuf>,
+    tcp_profile: Option<String>,
+    allowed_domains: Vec<String>,
+    denied_domains: Vec<String>,
+    allow_private_net: bool,
     insecure: bool,
 }
 
@@ -177,6 +205,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
         persona: None,
         profiles_dir: None,
         tcp_profile: None,
+        allow_private_net: false,
         insecure: false,
     };
     let mut it = args.iter();
@@ -207,6 +236,45 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             "--persona" => out.persona = Some(value("--persona")?),
             "--profiles-dir" => out.profiles_dir = Some(PathBuf::from(value("--profiles-dir")?)),
             "--tcp-profile" => out.tcp_profile = Some(value("--tcp-profile")?),
+            "--allow-private-net" => out.allow_private_net = true,
+            "--insecure" => out.insecure = true,
+            other => return Err(format!("unknown option: {other}")),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_mcp_args(args: &[String]) -> Result<McpArgs, String> {
+    let mut out = McpArgs {
+        proxy: None,
+        persona: None,
+        profiles_dir: None,
+        tcp_profile: None,
+        allowed_domains: Vec::new(),
+        denied_domains: Vec::new(),
+        allow_private_net: false,
+        insecure: false,
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = |name: &str| {
+            inline
+                .clone()
+                .or_else(|| it.next().cloned())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match flag {
+            "--proxy" => out.proxy = Some(value("--proxy")?),
+            "--persona" => out.persona = Some(value("--persona")?),
+            "--profiles-dir" => out.profiles_dir = Some(PathBuf::from(value("--profiles-dir")?)),
+            "--tcp-profile" => out.tcp_profile = Some(value("--tcp-profile")?),
+            "--allow-domain" => out.allowed_domains.push(value("--allow-domain")?),
+            "--deny-domain" => out.denied_domains.push(value("--deny-domain")?),
+            "--allow-private-net" => out.allow_private_net = true,
             "--insecure" => out.insecure = true,
             other => return Err(format!("unknown option: {other}")),
         }
@@ -495,6 +563,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), String> {
             tcp_profile,
             default_proxy,
             danger_accept_invalid_certs: args.insecure,
+            block_private_net: !args.allow_private_net,
             max_concurrency: args.concurrency,
         })
         .await
@@ -502,9 +571,38 @@ fn run_serve(args: &ServeArgs) -> Result<(), String> {
         let addr = srv.local_addr();
         let family = lb_js::COMPILED_FAMILY.map_or("none", |f| f.as_str());
         eprintln!(
-            "samurai serve listening on http://{addr} (family={family}, cdp=ws://{addr}/devtools/browser/samurai, render=POST http://{addr}/render)"
+            "samurai serve listening on http://{addr} (family={family}, ssrf_guard={}, cdp=ws://{addr}/devtools/browser/samurai, sessions=http://{addr}/sessions, render=POST http://{addr}/render)",
+            !args.allow_private_net
         );
         srv.run().await.map_err(|e| e.to_string())
+    })
+}
+
+fn run_mcp(args: &McpArgs) -> Result<(), String> {
+    let persona = Arc::new(select_persona(args.persona.as_deref())?);
+    let profile = Arc::new(load_tls_profile(&persona, args.profiles_dir.as_ref())?);
+    let tcp_profile = load_tcp_profile(
+        &persona,
+        args.tcp_profile.as_deref(),
+        args.profiles_dir.as_ref(),
+    )?;
+    let default_proxy = match &args.proxy {
+        Some(p) => Some(url::Url::parse(p).map_err(|e| format!("invalid proxy {p:?}: {e}"))?),
+        None => None,
+    };
+    if lb_js::HAS_JS_ENGINE {
+        lb_webapi_warm()?;
+    }
+    mcp::run_stdio(AgentConfig {
+        persona,
+        tls_profile: profile,
+        tcp_profile,
+        default_proxy,
+        danger_accept_invalid_certs: args.insecure,
+        block_private_net: !args.allow_private_net,
+        block_trackers: true,
+        allowed_domains: args.allowed_domains.clone(),
+        denied_domains: args.denied_domains.clone(),
     })
 }
 
@@ -557,6 +655,27 @@ fn main() -> ExitCode {
                 }
             };
             match run_serve(&parsed) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("mcp") => {
+            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            let parsed = match parse_mcp_args(&args[1..]) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}\n");
+                    eprint!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            match run_mcp(&parsed) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");

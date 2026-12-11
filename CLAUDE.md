@@ -30,15 +30,17 @@ Internal workspace library crates use the compact `lb-*` prefix.
 | `lb-net` | BoringSSL, hyper h1, forked h2 (`vendor/h2`), cookies, decoding, SOCKS5/HTTP proxies, `fetch`, `tcpfp` | M1, M1b, proxies done |
 | `lb-fptest` | Test support only, never shipped: ClientHello parser, JA3/JA4, Akamai H2, loopback capture server, profile builder, TCP SYN capture and JA4T | M1, M1b done |
 | `lb-dom` | Arena DOM, `html5ever` sink, CSS selectors, HTML5/text serializer | M2 done |
+| `lb-ax` | Agent accessibility tree (`@e1..@eN` refs), hidden-text prompt-injection sanitizer, Markdown, semantic diffs | v0.2 done |
+| `lb-agent` | Stateful multi-session manager, checkpoints/restore, domain policy, audit traces | v0.2 done |
 | `lb-webidl-gen` | WebIDL to Rust codegen (build time) | M2/M4 |
-| `lb-webapi` | DOM bindings, `fetch`, XHR, timers, storage, `URL`, `navigator`/UA-CH, Canvas 2D, WebGL, `OfflineAudioContext`, `screen`/`matchMedia`/`Intl`/WebRTC | M2 + M4 done |
+| `lb-webapi` | DOM bindings, interactive actions, `fetch`, XHR, timers, storage, `URL`, `navigator`/UA-CH, Canvas 2D, WebGL, `OfflineAudioContext`, `screen`/`matchMedia`/`Intl`/WebRTC | M2 + M4 + v0.2 done |
 | `lb-css` | Lazy CSS stylesheet parser and cascade (`cssparser`) | M3/M4 done |
 | `lb-layout` | On-demand `taffy` layout + persona font metric tables | M3/M4 done |
-| `lb-paint` | Lazy CPU Canvas 2D (`tiny-skia` + `png` + seeded `Sfc32` readback) | M4 done |
-| `lb-page` | Navigation, parallel `<script>` & dynamic chunk loader, HTML event loop | M2 + M4 done |
-| `lb-cdp` | Core CDP WebSocket server (`Browser`, `Target`, `Page`, `Runtime`, `DOM`) + `POST /render` HTTP API | M3 core done |
+| `lb-paint` | Lazy CPU Canvas 2D + wireframe / Set-of-Marks PNG renderer (`tiny-skia` + `png`) | M4 + v0.2 done |
+| `lb-page` | Navigation, parallel `<script>` & fetch loader, HTML event loop, interactive DOM actions | M2 + M4 + v0.2 done |
+| `lb-cdp` | Playwright-compatible CDP WebSocket server, Agent `/sessions/*` REST API, and `POST /render` | v0.2 done |
 | `lb-behavior` | Human input simulation | M5 |
-| `bin/samurai` | CLI; picks family by feature; `fetch`, `serve`, `tcp-shim` | `fetch`, `serve`, `tcp-shim` done |
+| `bin/samurai` | CLI; picks family by feature; `fetch`, `serve`, `mcp`, `tcp-shim` | v0.2 done |
 
 ## Commands
 ```bash

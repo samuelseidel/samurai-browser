@@ -16,6 +16,10 @@ pub enum NetError {
     Http(String),
     #[error("proxy: {0}")]
     Proxy(String),
+    #[error(
+        "blocked private/loopback address for {host}: {ip} (pass --allow-private-net to permit)"
+    )]
+    BlockedPrivateAddress { host: String, ip: String },
     #[error("body too large (limit {limit} bytes)")]
     BodyTooLarge { limit: usize },
     #[error("decode ({encoding}): {source}")]

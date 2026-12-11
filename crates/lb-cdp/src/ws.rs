@@ -118,14 +118,32 @@ pub async fn write_http_json(
     reason: &str,
     json_body: &str,
 ) -> std::io::Result<()> {
-    let resp = format!(
+    write_http_bytes(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        json_body.as_bytes(),
+    )
+    .await
+}
+
+pub async fn write_http_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{json_body}",
-        json_body.len()
+         Connection: close\r\n\r\n",
+        body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
     stream.flush().await
 }
 
@@ -335,7 +353,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let (chunks, rem) = input.as_chunks::<3>();

@@ -7,14 +7,17 @@ publish = false
 
 [features]
 default = ["chrome"]
-chrome = ["lb-js/chrome", "lb-page/chrome"]
-firefox = ["lb-js/firefox", "lb-page/firefox"]
+chrome = ["lb-agent/chrome", "lb-js/chrome", "lb-page/chrome"]
+firefox = ["lb-agent/firefox", "lb-js/firefox", "lb-page/firefox"]
 
 [dependencies]
+lb-agent = { path = "../lb-agent", default-features = false }
+lb-ax = { path = "../lb-ax" }
 lb-dom = { path = "../lb-dom" }
 lb-js = { path = "../lb-js", default-features = false }
 lb-net = { path = "../lb-net" }
 lb-page = { path = "../lb-page", default-features = false }
+lb-paint = { path = "../lb-paint" }
 lb-persona = { path = "../lb-persona" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

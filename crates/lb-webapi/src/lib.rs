@@ -103,6 +103,9 @@ pub struct WebRuntime {
     pub session_storage: BTreeMap<String, String>,
     pub cookies: BTreeMap<String, String>,
     pub set_cookie_headers: Vec<String>,
+    /// URL requested by a link click, form submission, or `location.href = ...`
+    /// that `lb-page` should navigate to after the current JS turn settles.
+    pub pending_navigation: Option<String>,
     sync_fetcher: Option<SyncFetchFn>,
     next_fetch_id: u32,
     next_timer_id: u32,
@@ -144,6 +147,7 @@ impl WebRuntime {
             session_storage: BTreeMap::new(),
             cookies,
             set_cookie_headers: Vec::new(),
+            pending_navigation: None,
             sync_fetcher: None,
             next_fetch_id: 1,
             next_timer_id: 1,
@@ -702,6 +706,12 @@ impl WebRuntime {
             "nav.setUrl" => {
                 if let Ok(u) = Url::parse(req_str(arg, "url")?) {
                     self.url = u;
+                }
+                Ok(Value::Null)
+            }
+            "nav.request" => {
+                if let Ok(u) = self.url.join(req_str(arg, "url")?) {
+                    self.pending_navigation = Some(u.as_str().to_owned());
                 }
                 Ok(Value::Null)
             }

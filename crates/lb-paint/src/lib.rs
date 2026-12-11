@@ -3,6 +3,8 @@
 //!
 //! Allocated lazily only when a page calls `canvas.getContext("2d")`.
 
+pub mod wireframe;
+
 use std::f32::consts::PI;
 
 use lb_persona::sfc32::Sfc32;

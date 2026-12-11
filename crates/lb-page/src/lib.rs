@@ -2,16 +2,20 @@
 //! event loop (microtasks, timers, async `fetch`/`XHR`, dynamic script chunks).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::Method;
+use lb_ax::{AxSnapshot, SnapshotOptions};
 use lb_dom::{Document, NodeId};
 use lb_js::{DefaultEngine, JsEngine, JsError, JsValue, Realm};
+use lb_layout::{LayoutEngine, LayoutRect};
 use lb_net::fetch::{NetContext, Request, Response};
+use lb_paint::wireframe::{WireframeOptions, render_wireframe_png};
+use lb_persona::Persona;
 use lb_webapi::{BOOTSTRAP_FN, ConsoleMessage, FetchOutcome, PendingFetch, WebRuntime};
 use serde_json::json;
 use url::Url;
@@ -85,6 +89,10 @@ pub struct Page {
     realm: Option<<DefaultEngine as JsEngine>::Realm>,
     runtime: Option<Rc<RefCell<WebRuntime>>>,
     executed_scripts: HashSet<NodeId>,
+    history: Vec<Url>,
+    layout: LayoutEngine,
+    init_scripts: Vec<String>,
+    pending_storage: Option<(BTreeMap<String, String>, BTreeMap<String, String>)>,
 }
 
 impl Page {
@@ -103,7 +111,43 @@ impl Page {
             realm: None,
             runtime: None,
             executed_scripts: HashSet::new(),
+            history: Vec::new(),
+            layout: LayoutEngine::new(),
+            init_scripts: Vec::new(),
+            pending_storage: None,
         }
+    }
+
+    /// Register a JavaScript snippet to execute on every new document before page
+    /// scripts run (used by CDP `Page.addScriptToEvaluateOnNewDocument`).
+    pub fn add_init_script(&mut self, source: String) {
+        self.init_scripts.push(source);
+    }
+
+    /// Export `(localStorage, sessionStorage)` maps from this page.
+    pub fn export_storage(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        if let Some(rt) = &self.runtime {
+            let b = rt.borrow();
+            (b.local_storage.clone(), b.session_storage.clone())
+        } else if let Some((l, s)) = &self.pending_storage {
+            (l.clone(), s.clone())
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        }
+    }
+
+    /// Import `(localStorage, sessionStorage)` into the live realm (or stage for next navigation).
+    pub fn import_storage(
+        &mut self,
+        local: BTreeMap<String, String>,
+        session: BTreeMap<String, String>,
+    ) {
+        if let Some(rt) = &self.runtime {
+            let mut b = rt.borrow_mut();
+            b.local_storage = local.clone();
+            b.session_storage = session.clone();
+        }
+        self.pending_storage = Some((local, session));
     }
 
     /// Navigate this page to `url`, executing scripts and driving the event
@@ -115,9 +159,15 @@ impl Page {
         url: Url,
         opts: &PageOptions,
     ) -> Result<(), PageError> {
+        // Preserve in-memory storage across same-session navigations.
+        let carry_storage = self.export_storage();
+        if self.final_url.as_str() != "about:blank" {
+            self.history.push(self.final_url.clone());
+        }
         // Drop any previous realm before creating the next one.
         self.realm = None;
         self.runtime = None;
+        self.layout.clear();
         self.console.clear();
         self.script_errors.clear();
         self.scripts_executed = 0;
@@ -139,20 +189,63 @@ impl Page {
         self.response = Some(resp);
 
         if !opts.execute_scripts || !is_html || !lb_js::HAS_JS_ENGINE {
+            self.pending_storage = Some(carry_storage);
             return Ok(());
         }
 
+        self.boot_realm_and_run(net, final_url, carry_storage, opts)
+            .await
+    }
+
+    /// Replace the page HTML directly (used by CDP `Page.setContent` and session
+    /// checkpoint restore) and boot the JS realm.
+    pub async fn set_content(
+        &mut self,
+        net: &mut NetContext,
+        url: Url,
+        html: &str,
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
+        let carry_storage = self.export_storage();
+        self.realm = None;
+        self.runtime = None;
+        self.layout.clear();
+        self.console.clear();
+        self.script_errors.clear();
+        self.scripts_executed = 0;
+        self.fetches_completed = 0;
+        self.executed_scripts.clear();
+
+        self.document = Rc::new(RefCell::new(Document::parse_html(html)));
+        self.final_url = url.clone();
+        if !opts.execute_scripts || !lb_js::HAS_JS_ENGINE {
+            self.pending_storage = Some(carry_storage);
+            return Ok(());
+        }
+        self.boot_realm_and_run(net, url, carry_storage, opts).await
+    }
+
+    async fn boot_realm_and_run(
+        &mut self,
+        net: &mut NetContext,
+        final_url: Url,
+        carry_storage: (BTreeMap<String, String>, BTreeMap<String, String>),
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
         // Build/reuse cached startup snapshot and spin up a fresh V8 realm.
         let mut engine = make_engine(opts.heap_limit_bytes)?;
         let mut realm = engine.new_realm();
 
         let init_cookies = net.cookies.header_for(&final_url);
-        let runtime = Rc::new(RefCell::new(WebRuntime::new(
+        let mut rt_inner = WebRuntime::new(
             Rc::clone(&self.document),
             Arc::clone(&net.persona),
             final_url.clone(),
             init_cookies.as_deref(),
-        )));
+        );
+        rt_inner.local_storage = carry_storage.0;
+        rt_inner.session_storage = carry_storage.1;
+        let runtime = Rc::new(RefCell::new(rt_inner));
 
         let cfg_json = runtime.borrow().bootstrap_config_json();
         realm.bootstrap_host(
@@ -160,6 +253,13 @@ impl Page {
             BOOTSTRAP_FN,
             &cfg_json,
         )?;
+
+        // Run any registered pre-document init scripts (CDP `addScriptToEvaluateOnNewDocument`).
+        for script in &self.init_scripts {
+            if let Err(e) = realm.evaluate(script, "samurai://init-script") {
+                self.script_errors.push(e.message);
+            }
+        }
 
         // Collect initial `<script>` elements in document order and prefetch
         // external `<script src>` in parallel (bounded concurrency) before
@@ -279,6 +379,201 @@ impl Page {
     /// Extract visible text from current live DOM.
     pub fn text(&self) -> String {
         self.document.borrow().to_text()
+    }
+
+    /// Capture an agent-native accessibility snapshot (`@e1..@eN` refs, Markdown,
+    /// hidden-text sanitizer, JSON-LD, and human-gate detection).
+    pub fn snapshot(&mut self, persona: &Persona, opts: &SnapshotOptions) -> AxSnapshot {
+        let doc = self.document.borrow();
+        AxSnapshot::capture(
+            &doc,
+            persona,
+            &mut self.layout,
+            self.final_url.as_str(),
+            opts,
+        )
+    }
+
+    /// Render a lightweight wireframe / Set-of-Marks PNG of the current page.
+    pub fn capture_wireframe_png(
+        &mut self,
+        persona: &Persona,
+        snap_opts: &SnapshotOptions,
+        wf_opts: &WireframeOptions,
+    ) -> Result<(Vec<u8>, AxSnapshot), String> {
+        let doc = self.document.borrow();
+        let snap = AxSnapshot::capture(
+            &doc,
+            persona,
+            &mut self.layout,
+            self.final_url.as_str(),
+            snap_opts,
+        );
+        let png = render_wireframe_png(&doc, persona, &mut self.layout, &snap, wf_opts)?;
+        Ok((png, snap))
+    }
+
+    /// Compute layout box for a single DOM node (powers CDP `DOM.getBoxModel`).
+    pub fn box_of(&mut self, persona: &Persona, node_id: NodeId) -> LayoutRect {
+        let doc = self.document.borrow();
+        self.layout.rect_of(&doc, persona, node_id)
+    }
+
+    /// Dispatch a real DOM click on `node_id`, pump triggered scripts/fetches, and
+    /// follow any resulting `<a href>` or `<form>` navigation.
+    pub async fn click(
+        &mut self,
+        net: &mut NetContext,
+        node_id: NodeId,
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
+        self.dispatch_action(
+            net,
+            "action.click",
+            &json!({ "id": node_id.0 }).to_string(),
+            opts,
+        )
+        .await
+    }
+
+    /// Hit-test `(x, y)` via `lb-layout` and dispatch a click on the target element
+    /// (powers CDP `Input.dispatchMouseEvent`).
+    pub async fn click_at(
+        &mut self,
+        net: &mut NetContext,
+        x: f32,
+        y: f32,
+        opts: &PageOptions,
+    ) -> Result<Option<NodeId>, PageError> {
+        let hit = {
+            let doc = self.document.borrow();
+            self.layout.element_from_point(&doc, &net.persona, x, y)
+        };
+        if let Some(id) = hit {
+            self.click(net, id, opts).await?;
+        }
+        Ok(hit)
+    }
+
+    /// Fill an input or textarea element and fire `input` + `change` events.
+    pub async fn fill(
+        &mut self,
+        net: &mut NetContext,
+        node_id: NodeId,
+        value: &str,
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
+        self.dispatch_action(
+            net,
+            "action.fill",
+            &json!({ "id": node_id.0, "value": value }).to_string(),
+            opts,
+        )
+        .await
+    }
+
+    /// Select an option on a `<select>` element by value or label text.
+    pub async fn select(
+        &mut self,
+        net: &mut NetContext,
+        node_id: NodeId,
+        value: &str,
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
+        self.dispatch_action(
+            net,
+            "action.select",
+            &json!({ "id": node_id.0, "value": value }).to_string(),
+            opts,
+        )
+        .await
+    }
+
+    /// Dispatch keyboard events (`keydown`, `keypress`, `keyup`) on the active element.
+    pub async fn press_key(
+        &mut self,
+        net: &mut NetContext,
+        key: &str,
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
+        self.dispatch_action(
+            net,
+            "action.press",
+            &json!({ "key": key }).to_string(),
+            opts,
+        )
+        .await
+    }
+
+    /// Scroll the viewport by `(dx, dy)` and dispatch `scroll`.
+    pub async fn scroll(
+        &mut self,
+        net: &mut NetContext,
+        dx: f64,
+        dy: f64,
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
+        self.dispatch_action(
+            net,
+            "action.scroll",
+            &json!({ "dx": dx, "dy": dy }).to_string(),
+            opts,
+        )
+        .await
+    }
+
+    /// Navigate back to the previous URL in this page's history stack.
+    pub async fn go_back(
+        &mut self,
+        net: &mut NetContext,
+        opts: &PageOptions,
+    ) -> Result<bool, PageError> {
+        let Some(prev) = self.history.pop() else {
+            return Ok(false);
+        };
+        // Temporarily reset final_url so `goto` doesn't push current URL back as a duplicate loop.
+        self.final_url = Url::parse("about:blank").expect("valid url");
+        self.goto(net, prev, opts).await?;
+        Ok(true)
+    }
+
+    async fn dispatch_action(
+        &mut self,
+        net: &mut NetContext,
+        kind: &str,
+        payload: &str,
+        opts: &PageOptions,
+    ) -> Result<(), PageError> {
+        let pending_nav =
+            if let (Some(mut realm), Some(runtime)) = (self.realm.take(), self.runtime.clone()) {
+                if let Err(e) = realm.dispatch_event(kind, payload) {
+                    self.script_errors.push(e.message);
+                }
+                realm.perform_microtask_checkpoint();
+                self.pump_event_loop(net, &mut realm, &runtime, opts).await;
+                let nav = {
+                    let mut rt = runtime.borrow_mut();
+                    if !rt.set_cookie_headers.is_empty() {
+                        let hdrs = std::mem::take(&mut rt.set_cookie_headers);
+                        net.cookies.store_response(&rt.url, &hdrs);
+                    }
+                    self.console = rt.console.clone();
+                    self.final_url = rt.url.clone();
+                    rt.pending_navigation.take()
+                };
+                self.realm = Some(realm);
+                nav
+            } else {
+                None
+            };
+
+        if let Some(next_str) = pending_nav
+            && let Ok(next_url) = self.final_url.join(&next_str)
+            && matches!(next_url.scheme(), "http" | "https")
+        {
+            self.goto(net, next_url, opts).await?;
+        }
+        Ok(())
     }
 
     async fn run_script_node(

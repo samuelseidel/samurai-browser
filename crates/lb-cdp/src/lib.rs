@@ -1,23 +1,27 @@
-//! Chrome DevTools Protocol (CDP) WebSocket server and fast HTTP `/render`
-//! endpoint for Samurai Browser (`samurai serve --port 9222`).
+//! Chrome DevTools Protocol (CDP) WebSocket server, fast HTTP `/render`
+//! endpoint, and stateful AI-Agent `/sessions/*` REST API (`samurai serve`).
 //!
-//! Each render request or CDP session executes on its own single-threaded
-//! Tokio `current_thread` worker so V8 isolates remain strictly thread-pinned
-//! with zero cross-thread locking.
+//! Each render request, agent session, or CDP session executes on its own
+//! single-threaded Tokio `current_thread` worker so V8 isolates remain strictly
+//! thread-pinned with zero cross-thread locking.
 
 pub mod ws;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use lb_agent::{AgentAction, AgentConfig, SessionCreateOptions, SessionManager};
+use lb_ax::SnapshotOptions;
 use lb_dom::NodeId;
 use lb_js::JsValue;
 use lb_net::ClientHelloProfile;
 use lb_net::fetch::NetContext;
 use lb_net::tcpfp::TcpProfile;
 use lb_page::{Page, PageOptions};
+use lb_paint::wireframe::WireframeOptions;
 use lb_persona::Persona;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +38,8 @@ pub struct ServerConfig {
     pub tcp_profile: Option<Arc<TcpProfile>>,
     pub default_proxy: Option<Url>,
     pub danger_accept_invalid_certs: bool,
+    /// Block private/loopback/metadata IP ranges (SSRF protection).
+    pub block_private_net: bool,
     pub max_concurrency: usize,
 }
 
@@ -81,11 +87,12 @@ pub struct RenderResponse {
     pub elapsed_ms: u64,
 }
 
-/// Running CDP + HTTP render server.
+/// Running CDP + Agent REST + HTTP render server.
 pub struct Server {
     listener: TcpListener,
     addr: SocketAddr,
     cfg: Arc<ServerConfig>,
+    sessions: Arc<SessionManager>,
     requests: Arc<AtomicU64>,
     concurrency: Arc<Semaphore>,
 }
@@ -95,10 +102,22 @@ impl Server {
         let listener = TcpListener::bind(cfg.bind).await?;
         let addr = listener.local_addr()?;
         let max_c = cfg.max_concurrency.max(1);
+        let sessions = Arc::new(SessionManager::new(AgentConfig {
+            persona: Arc::clone(&cfg.persona),
+            tls_profile: Arc::clone(&cfg.tls_profile),
+            tcp_profile: cfg.tcp_profile.clone(),
+            default_proxy: cfg.default_proxy.clone(),
+            danger_accept_invalid_certs: cfg.danger_accept_invalid_certs,
+            block_private_net: cfg.block_private_net,
+            block_trackers: true,
+            allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+        }));
         Ok(Self {
             listener,
             addr,
             cfg: Arc::new(cfg),
+            sessions,
             requests: Arc::new(AtomicU64::new(0)),
             concurrency: Arc::new(Semaphore::new(max_c)),
         })
@@ -113,11 +132,14 @@ impl Server {
         loop {
             let (stream, _peer) = self.listener.accept().await?;
             let cfg = Arc::clone(&self.cfg);
+            let sessions = Arc::clone(&self.sessions);
             let addr = self.addr;
             let requests = Arc::clone(&self.requests);
             let concurrency = Arc::clone(&self.concurrency);
             tokio::spawn(async move {
-                if let Err(e) = handle_conn(stream, addr, cfg, requests, concurrency).await {
+                if let Err(e) =
+                    handle_conn(stream, addr, cfg, sessions, requests, concurrency).await
+                {
                     tracing::debug!(error = %e, "connection closed");
                 }
             });
@@ -129,6 +151,7 @@ async fn handle_conn(
     mut stream: TcpStream,
     addr: SocketAddr,
     cfg: Arc<ServerConfig>,
+    sessions: Arc<SessionManager>,
     requests: Arc<AtomicU64>,
     concurrency: Arc<Semaphore>,
 ) -> std::io::Result<()> {
@@ -143,7 +166,17 @@ async fn handle_conn(
         return Ok(());
     }
 
-    let path = req.path.split('?').next().unwrap_or("/");
+    let (path, query) = match req.path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (req.path.as_str(), ""),
+    };
+
+    // Agent Session REST API (`/sessions` and `/sessions/{id}/...`)
+    if path == "/sessions" || path.starts_with("/sessions/") {
+        return handle_agent_http(&mut stream, &req.method, path, query, &req.body, &sessions)
+            .await;
+    }
+
     match (req.method.as_str(), path) {
         ("GET", "/health") => {
             let family = lb_js::COMPILED_FAMILY.map_or("none", |f| f.as_str());
@@ -153,6 +186,8 @@ async fn handle_conn(
                 "version": env!("CARGO_PKG_VERSION"),
                 "family": family,
                 "js_engine": lb_js::HAS_JS_ENGINE,
+                "ssrf_protection": cfg.block_private_net,
+                "active_sessions": sessions.active_count(),
                 "requests": requests.load(Ordering::Relaxed),
             })
             .to_string();
@@ -213,6 +248,245 @@ async fn handle_conn(
     }
 }
 
+// ---- Stateful Agent Session REST API ----
+
+#[derive(Deserialize)]
+struct GotoBody {
+    url: String,
+    #[serde(default)]
+    wait_ms: u64,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default = "default_max_chars")]
+    max_chars: usize,
+}
+
+#[derive(Deserialize)]
+struct ActBody {
+    #[serde(default)]
+    actions: Vec<AgentAction>,
+    #[serde(default)]
+    action: Option<AgentAction>,
+    #[serde(default = "default_max_chars")]
+    max_chars: usize,
+}
+
+#[derive(Deserialize)]
+struct RestoreBody {
+    checkpoint_id: String,
+    #[serde(default = "default_max_chars")]
+    max_chars: usize,
+}
+
+fn default_max_chars() -> usize {
+    16_000
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+async fn handle_agent_http(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    sessions: &SessionManager,
+) -> std::io::Result<()> {
+    if method == "POST" && path == "/sessions" {
+        let opts: SessionCreateOptions = if body.is_empty() {
+            SessionCreateOptions::default()
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(o) => o,
+                Err(e) => {
+                    let msg = json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    return ws::write_http_json(stream, 400, "Bad Request", &msg).await;
+                }
+            }
+        };
+        return match sessions.create_session(opts) {
+            Ok((id, _)) => {
+                let out = json!({ "session_id": id }).to_string();
+                ws::write_http_json(stream, 201, "Created", &out).await
+            }
+            Err(e) => {
+                let out = json!({ "error": e }).to_string();
+                ws::write_http_json(stream, 500, "Internal Server Error", &out).await
+            }
+        };
+    }
+
+    let rest = path.strip_prefix("/sessions/").unwrap_or("");
+    let (sid, sub) = match rest.split_once('/') {
+        Some((s, r)) => (s, r),
+        None => (rest, ""),
+    };
+
+    if method == "DELETE" && sub.is_empty() {
+        let closed = sessions.close_session(sid);
+        let status = if closed { 200 } else { 404 };
+        let reason = if closed { "OK" } else { "Not Found" };
+        let out = json!({ "closed": closed, "session_id": sid }).to_string();
+        return ws::write_http_json(stream, status, reason, &out).await;
+    }
+
+    let Some(sess) = sessions.get(sid) else {
+        let out = json!({ "error": format!("unknown session: {sid}") }).to_string();
+        return ws::write_http_json(stream, 404, "Not Found", &out).await;
+    };
+
+    match (method, sub) {
+        ("POST", "goto") => {
+            let req: GotoBody = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    return ws::write_http_json(stream, 400, "Bad Request", &msg).await;
+                }
+            };
+            match sess
+                .goto(req.url, req.wait_ms, req.timeout_ms, req.max_chars)
+                .await
+            {
+                Ok(reply) => {
+                    let out = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into());
+                    ws::write_http_json(stream, 200, "OK", &out).await
+                }
+                Err(e) => {
+                    let out = json!({ "error": e }).to_string();
+                    ws::write_http_json(stream, 502, "Bad Gateway", &out).await
+                }
+            }
+        }
+        ("GET", "snapshot") => {
+            let mode = query_param(query, "mode").unwrap_or("both");
+            let width = query_param(query, "width")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1280);
+            let height = query_param(query, "height")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(800);
+            let som = query_param(query, "som").is_none_or(|v| v != "false");
+            let max_chars = query_param(query, "max_chars")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16_000);
+            let include_hidden = query_param(query, "include_hidden") == Some("true");
+            let include_png = mode == "som_png" || mode == "png";
+            let include_html = mode == "html";
+
+            match sess
+                .snapshot(
+                    include_html,
+                    include_png,
+                    som,
+                    width,
+                    height,
+                    SnapshotOptions {
+                        include_hidden,
+                        include_layout: true,
+                        max_chars,
+                    },
+                )
+                .await
+            {
+                Ok(rep) => {
+                    if let Some(png) = rep.png_bytes {
+                        ws::write_http_bytes(stream, 200, "OK", "image/png", &png).await
+                    } else {
+                        let out = json!({
+                            "url": rep.snapshot.url,
+                            "title": rep.snapshot.title,
+                            "compact": rep.compact,
+                            "markdown": rep.snapshot.markdown,
+                            "html": rep.html,
+                            "sanitized_hidden_nodes": rep.snapshot.sanitized_hidden_nodes,
+                            "needs_human": rep.snapshot.needs_human,
+                            "elements": rep.snapshot.elements,
+                            "json_ld": rep.snapshot.json_ld,
+                        })
+                        .to_string();
+                        ws::write_http_json(stream, 200, "OK", &out).await
+                    }
+                }
+                Err(e) => {
+                    let out = json!({ "error": e }).to_string();
+                    ws::write_http_json(stream, 500, "Internal Server Error", &out).await
+                }
+            }
+        }
+        ("POST", "act") => {
+            let mut req: ActBody = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    return ws::write_http_json(stream, 400, "Bad Request", &msg).await;
+                }
+            };
+            if let Some(single) = req.action.take() {
+                req.actions.push(single);
+            }
+            match sess.act(req.actions, req.max_chars).await {
+                Ok(reply) => {
+                    let out = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into());
+                    ws::write_http_json(stream, 200, "OK", &out).await
+                }
+                Err(e) => {
+                    let out = json!({ "error": e }).to_string();
+                    ws::write_http_json(stream, 400, "Bad Request", &out).await
+                }
+            }
+        }
+        ("POST", "checkpoint") => match sess.checkpoint().await {
+            Ok(id) => {
+                let out = json!({ "checkpoint_id": id }).to_string();
+                ws::write_http_json(stream, 200, "OK", &out).await
+            }
+            Err(e) => {
+                let out = json!({ "error": e }).to_string();
+                ws::write_http_json(stream, 500, "Internal Server Error", &out).await
+            }
+        },
+        ("POST", "restore") => {
+            let req: RestoreBody = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    return ws::write_http_json(stream, 400, "Bad Request", &msg).await;
+                }
+            };
+            match sess.restore(req.checkpoint_id, req.max_chars).await {
+                Ok(reply) => {
+                    let out = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into());
+                    ws::write_http_json(stream, 200, "OK", &out).await
+                }
+                Err(e) => {
+                    let out = json!({ "error": e }).to_string();
+                    ws::write_http_json(stream, 404, "Not Found", &out).await
+                }
+            }
+        }
+        ("GET", "trace") => match sess.trace().await {
+            Ok(entries) => {
+                let out = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into());
+                ws::write_http_json(stream, 200, "OK", &out).await
+            }
+            Err(e) => {
+                let out = json!({ "error": e }).to_string();
+                ws::write_http_json(stream, 500, "Internal Server Error", &out).await
+            }
+        },
+        _ => {
+            let out = json!({ "error": "not found" }).to_string();
+            ws::write_http_json(stream, 404, "Not Found", &out).await
+        }
+    }
+}
+
 /// Run a single `/render` request on a thread-pinned `current_thread` Tokio
 /// runtime so the V8 isolate never crosses OS threads.
 async fn run_render_on_worker(
@@ -228,6 +502,7 @@ async fn run_render_on_worker(
                 .map_err(|e| e.to_string())?;
             net.danger_accept_invalid_certs =
                 req.insecure.unwrap_or(cfg.danger_accept_invalid_certs);
+            net.block_private_net = cfg.block_private_net;
             let proxy_str = req.proxy.as_deref();
             if let Some(p) = proxy_str {
                 let purl = Url::parse(p).map_err(|e| format!("invalid proxy: {e}"))?;
@@ -291,7 +566,7 @@ async fn run_render_on_worker(
         .map_err(|_| "render worker terminated unexpectedly".to_owned())?
 }
 
-// ---- CDP WebSocket session backed by a dedicated thread-pinned `Page` ----
+// ---- CDP WebSocket session backed by multi-target thread-pinned `Page`s ----
 
 struct CdpCommand {
     id: u64,
@@ -301,10 +576,39 @@ struct CdpCommand {
     reply: oneshot::Sender<Vec<String>>,
 }
 
+struct CdpState {
+    targets: HashMap<String, Page>,
+    sessions: HashMap<String, String>,
+    next_target: u64,
+    next_session: u64,
+    next_ctx: u64,
+}
+
+impl CdpState {
+    fn new() -> Self {
+        let mut targets = HashMap::new();
+        targets.insert("main".into(), Page::blank());
+        Self {
+            targets,
+            sessions: HashMap::new(),
+            next_target: 1,
+            next_session: 1,
+            next_ctx: 1,
+        }
+    }
+
+    fn page_for_mut(&mut self, session_id: Option<&str>) -> &mut Page {
+        let tid = session_id
+            .and_then(|s| self.sessions.get(s))
+            .cloned()
+            .unwrap_or_else(|| "main".into());
+        self.targets.entry(tid).or_insert_with(Page::blank)
+    }
+}
+
 async fn handle_cdp_ws(mut stream: TcpStream, cfg: Arc<ServerConfig>) -> std::io::Result<()> {
     let (tx, mut rx) = mpsc::channel::<CdpCommand>(32);
 
-    // Spawn a thread-pinned worker owning `NetContext` + `Page` for this CDP client.
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -317,6 +621,7 @@ async fn handle_cdp_ws(mut stream: TcpStream, cfg: Arc<ServerConfig>) -> std::io
             return;
         };
         net.danger_accept_invalid_certs = cfg.danger_accept_invalid_certs;
+        net.block_private_net = cfg.block_private_net;
         if let Some(p) = &cfg.default_proxy {
             match net.with_proxy(p) {
                 Ok(n) => net = n,
@@ -335,10 +640,10 @@ async fn handle_cdp_ws(mut stream: TcpStream, cfg: Arc<ServerConfig>) -> std::io
                 }
             }
         }
-        let mut page = Page::blank();
+        let mut state = CdpState::new();
         rt.block_on(async move {
             while let Some(cmd) = rx.recv().await {
-                let msgs = execute_cdp_command(&cfg, &mut net, &mut page, &cmd).await;
+                let msgs = execute_cdp_command(&mut net, &mut state, &cmd).await;
                 let _ = cmd.reply.send(msgs);
             }
         });
@@ -379,63 +684,175 @@ async fn handle_cdp_ws(mut stream: TcpStream, cfg: Arc<ServerConfig>) -> std::io
 }
 
 async fn execute_cdp_command(
-    cfg: &ServerConfig,
     net: &mut NetContext,
-    page: &mut Page,
+    state: &mut CdpState,
     cmd: &CdpCommand,
 ) -> Vec<String> {
     let mut events = Vec::new();
+    let sid_opt = cmd.session_id.as_deref();
+
     let result: Result<Value, (i64, String)> = match cmd.method.as_str() {
         "Browser.getVersion" => Ok(json!({
             "protocolVersion": "1.3",
             "product": format!("Samurai/{}", env!("CARGO_PKG_VERSION")),
             "revision": env!("CARGO_PKG_VERSION"),
-            "userAgent": cfg.persona.user_agent,
+            "userAgent": net.persona.user_agent,
             "jsVersion": if lb_js::HAS_JS_ENGINE { "158" } else { "0" },
         })),
         "Browser.close"
+        | "Browser.setDownloadBehavior"
         | "Page.enable"
+        | "Page.disable"
+        | "Page.setLifecycleEventsEnabled"
+        | "Page.setBypassCSP"
+        | "Page.bringToFront"
         | "Runtime.enable"
+        | "Runtime.disable"
+        | "Runtime.runIfWaitingForDebugger"
+        | "Runtime.releaseObject"
+        | "Runtime.addBinding"
         | "DOM.enable"
+        | "DOM.disable"
         | "Network.enable"
+        | "Network.disable"
+        | "Network.setExtraHTTPHeaders"
+        | "Network.setCacheDisabled"
+        | "Fetch.enable"
+        | "Fetch.disable"
+        | "Accessibility.enable"
+        | "Accessibility.disable"
+        | "Log.enable"
+        | "Log.disable"
+        | "Security.enable"
+        | "Security.setIgnoreCertificateErrors"
         | "Target.setDiscoverTargets"
         | "Target.setAutoAttach"
-        | "Page.setLifecycleEventsEnabled"
-        | "Emulation.setDeviceMetricsOverride" => Ok(json!({})),
-        "Target.createBrowserContext" => Ok(json!({ "browserContextId": "ctx-1" })),
+        | "Emulation.setFocusEmulationEnabled"
+        | "Emulation.setEmulatedMedia"
+        | "Emulation.setScriptExecutionDisabled" => Ok(json!({})),
+
+        // ---- Multi-context & multi-target management ----
+        "Target.createBrowserContext" => {
+            let id = format!("ctx-{}", state.next_ctx);
+            state.next_ctx += 1;
+            Ok(json!({ "browserContextId": id }))
+        }
         "Target.disposeBrowserContext" => Ok(json!({})),
-        "Target.getTargets" => Ok(json!({
-            "targetInfos": [{
-                "targetId": "main",
-                "type": "page",
-                "title": page.document.borrow().title(),
-                "url": page.final_url.as_str(),
-                "attached": true,
-            }]
-        })),
-        "Target.createTarget" => Ok(json!({ "targetId": "main" })),
-        "Target.attachToTarget" => Ok(json!({ "sessionId": "session-1" })),
-        "Target.closeTarget" => Ok(json!({ "success": true })),
-        "Page.getFrameTree" => Ok(json!({
-            "frameTree": {
-                "frame": {
-                    "id": "frame-1",
-                    "loaderId": "loader-1",
-                    "url": page.final_url.as_str(),
-                    "securityOrigin": page.final_url.origin().ascii_serialization(),
-                    "mimeType": "text/html",
-                }
+        "Target.getTargets" => {
+            let infos: Vec<Value> = state
+                .targets
+                .iter()
+                .map(|(tid, p)| {
+                    json!({
+                        "targetId": tid,
+                        "type": "page",
+                        "title": p.document.borrow().title(),
+                        "url": p.final_url.as_str(),
+                        "attached": state.sessions.values().any(|v| v == tid),
+                    })
+                })
+                .collect();
+            Ok(json!({ "targetInfos": infos }))
+        }
+        "Target.createTarget" => {
+            let tid = format!("target-{}", state.next_target);
+            state.next_target += 1;
+            let mut page = Page::blank();
+            if let Some(u) = cmd.params["url"].as_str()
+                && u != "about:blank"
+                && !u.is_empty()
+                && let Ok(parsed) = Url::parse(u)
+            {
+                let _ = page.goto(net, parsed, &PageOptions::default()).await;
             }
-        })),
+            state.targets.insert(tid.clone(), page);
+            Ok(json!({ "targetId": tid }))
+        }
+        "Target.attachToTarget" => {
+            let tid = cmd.params["targetId"].as_str().unwrap_or("main").to_owned();
+            state.targets.entry(tid.clone()).or_insert_with(Page::blank);
+            let sid = format!("session-{}", state.next_session);
+            state.next_session += 1;
+            state.sessions.insert(sid.clone(), tid.clone());
+            events.push(cdp_event(
+                "Target.attachedToTarget",
+                json!({
+                    "sessionId": sid,
+                    "targetInfo": {
+                        "targetId": tid,
+                        "type": "page",
+                        "attached": true,
+                    },
+                    "waitingForDebugger": false,
+                }),
+                None,
+            ));
+            Ok(json!({ "sessionId": sid }))
+        }
+        "Target.closeTarget" => {
+            let tid = cmd.params["targetId"].as_str().unwrap_or("");
+            let removed = state.targets.remove(tid).is_some();
+            state.sessions.retain(|_, v| v != tid);
+            Ok(json!({ "success": removed }))
+        }
+
+        // ---- Page domain ----
+        "Page.getFrameTree" => {
+            let page = state.page_for_mut(sid_opt);
+            Ok(json!({
+                "frameTree": {
+                    "frame": {
+                        "id": "frame-1",
+                        "loaderId": "loader-1",
+                        "url": page.final_url.as_str(),
+                        "securityOrigin": page.final_url.origin().ascii_serialization(),
+                        "mimeType": "text/html",
+                    }
+                }
+            }))
+        }
+        "Page.getLayoutMetrics" => {
+            let scr = &net.persona.screen;
+            Ok(json!({
+                "layoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": scr.inner_width, "clientHeight": scr.inner_height },
+                "visualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": scr.inner_width, "clientHeight": scr.inner_height, "scale": 1, "zoom": 1 },
+                "contentSize": { "x": 0, "y": 0, "width": scr.inner_width, "height": scr.inner_height },
+            }))
+        }
+        "Page.addScriptToEvaluateOnNewDocument" => {
+            let src = cmd.params["source"].as_str().unwrap_or("").to_owned();
+            let page = state.page_for_mut(sid_opt);
+            page.add_init_script(src);
+            Ok(json!({ "identifier": "init-1" }))
+        }
+        "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 1 })),
+        "Page.setDocumentContent" | "Page.setContent" => {
+            let html = cmd.params["html"].as_str().unwrap_or("");
+            let page = state.page_for_mut(sid_opt);
+            let url = page.final_url.clone();
+            match page
+                .set_content(net, url, html, &PageOptions::default())
+                .await
+            {
+                Ok(()) => Ok(json!({})),
+                Err(e) => Err((-32000, e.to_string())),
+            }
+        }
         "Page.navigate" => {
             let url_str = cmd.params["url"].as_str().unwrap_or("");
+            let page = state.page_for_mut(sid_opt);
             match Url::parse(url_str) {
                 Ok(u) => match page.goto(net, u, &PageOptions::default()).await {
                     Ok(()) => {
                         events.push(cdp_event(
+                            "Page.domContentEventFired",
+                            json!({ "timestamp": 0.0 }),
+                            sid_opt,
+                        ));
+                        events.push(cdp_event(
                             "Page.loadEventFired",
                             json!({ "timestamp": 0.0 }),
-                            cmd.session_id.as_deref(),
+                            sid_opt,
                         ));
                         Ok(json!({ "frameId": "frame-1", "loaderId": "loader-1" }))
                     }
@@ -444,8 +861,79 @@ async fn execute_cdp_command(
                 Err(e) => Err((-32602, format!("invalid url: {e}"))),
             }
         }
+        "Page.reload" => {
+            let page = state.page_for_mut(sid_opt);
+            let url = page.final_url.clone();
+            match page.goto(net, url, &PageOptions::default()).await {
+                Ok(()) => {
+                    events.push(cdp_event(
+                        "Page.loadEventFired",
+                        json!({ "timestamp": 0.0 }),
+                        sid_opt,
+                    ));
+                    Ok(json!({}))
+                }
+                Err(e) => Err((-32000, e.to_string())),
+            }
+        }
+        "Page.captureScreenshot" => {
+            let set_of_marks = cmd.params["setOfMarks"].as_bool().unwrap_or(false);
+            let page = state.page_for_mut(sid_opt);
+            let wf_opts = WireframeOptions {
+                width: net.persona.screen.inner_width.clamp(320, 1920),
+                height: net.persona.screen.inner_height.clamp(240, 1440),
+                set_of_marks,
+            };
+            match page.capture_wireframe_png(&net.persona, &SnapshotOptions::default(), &wf_opts) {
+                Ok((png, _)) => Ok(json!({ "data": ws::base64_encode(&png) })),
+                Err(e) => Err((-32000, e)),
+            }
+        }
+
+        // ---- Input domain (mouse, keyboard, text insertion) ----
+        "Input.dispatchMouseEvent" => {
+            let kind = cmd.params["type"].as_str().unwrap_or("");
+            if kind == "mouseReleased" {
+                let x = cmd.params["x"].as_f64().unwrap_or(0.0) as f32;
+                let y = cmd.params["y"].as_f64().unwrap_or(0.0) as f32;
+                let page = state.page_for_mut(sid_opt);
+                let _ = page.click_at(net, x, y, &PageOptions::default()).await;
+            }
+            Ok(json!({}))
+        }
+        "Input.dispatchKeyEvent" => {
+            let kind = cmd.params["type"].as_str().unwrap_or("");
+            if kind == "keyDown" || kind == "rawKeyDown" {
+                let key = cmd.params["key"].as_str().unwrap_or("");
+                if !key.is_empty() {
+                    let page = state.page_for_mut(sid_opt);
+                    let _ = page.press_key(net, key, &PageOptions::default()).await;
+                }
+            }
+            Ok(json!({}))
+        }
+        "Input.insertText" => {
+            let text = cmd.params["text"].as_str().unwrap_or("");
+            let page = state.page_for_mut(sid_opt);
+            let js = format!(
+                "(() => {{ const el = document.activeElement; if (el && 'value' in el) {{ el.value = (el.value || '') + {}; el.dispatchEvent(new InputEvent('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }} }})()",
+                json!(text)
+            );
+            let _ = page.evaluate(net, &js, "cdp://insertText", 0).await;
+            Ok(json!({}))
+        }
+
+        // ---- Accessibility domain (backed directly by lb-ax) ----
+        "Accessibility.getFullAXTree" | "Accessibility.queryAXTree" => {
+            let page = state.page_for_mut(sid_opt);
+            let snap = page.snapshot(&net.persona, &SnapshotOptions::default());
+            Ok(json!({ "nodes": snap.to_cdp_ax_nodes() }))
+        }
+
+        // ---- Runtime domain ----
         "Runtime.evaluate" => {
             let expr = cmd.params["expression"].as_str().unwrap_or("");
+            let page = state.page_for_mut(sid_opt);
             match page.evaluate(net, expr, "cdp://evaluate", 0).await {
                 Ok(val) => Ok(json!({ "result": js_value_to_remote_object(&val) })),
                 Err(e) => Ok(json!({
@@ -454,7 +942,142 @@ async fn execute_cdp_command(
                 })),
             }
         }
+        "Runtime.callFunctionOn" => {
+            let decl = cmd.params["functionDeclaration"]
+                .as_str()
+                .unwrap_or("function(){}");
+            let args_json: Vec<String> = cmd.params["arguments"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|a| {
+                            a.get("value")
+                                .map_or_else(|| "undefined".into(), Value::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let expr = format!("({decl}).apply(globalThis, [{}])", args_json.join(", "));
+            let page = state.page_for_mut(sid_opt);
+            match page.evaluate(net, &expr, "cdp://callFunctionOn", 0).await {
+                Ok(val) => Ok(json!({ "result": js_value_to_remote_object(&val) })),
+                Err(e) => Ok(json!({
+                    "result": { "type": "undefined" },
+                    "exceptionDetails": { "text": e.to_string() },
+                })),
+            }
+        }
+        "Runtime.getProperties" => Ok(json!({ "result": [] })),
+
+        // ---- Network domain (cookies) ----
+        "Network.getCookies" => {
+            let page = state.page_for_mut(sid_opt);
+            let url = page.final_url.clone();
+            let domain = url.host_str().unwrap_or("").to_owned();
+            let mut cookies = Vec::new();
+            if let Some(hdr) = net.cookies.header_for(&url) {
+                for pair in hdr.split(';') {
+                    if let Some((k, v)) = pair.trim().split_once('=') {
+                        cookies.push(json!({
+                            "name": k.trim(),
+                            "value": v.trim(),
+                            "domain": domain,
+                            "path": "/",
+                            "secure": url.scheme() == "https",
+                            "httpOnly": false,
+                        }));
+                    }
+                }
+            }
+            Ok(json!({ "cookies": cookies }))
+        }
+        "Network.setCookies" => {
+            if let Some(arr) = cmd.params["cookies"].as_array() {
+                for c in arr {
+                    let name = c["name"].as_str().unwrap_or("");
+                    let value = c["value"].as_str().unwrap_or("");
+                    let url_str = c["url"].as_str().map(ToOwned::to_owned).or_else(|| {
+                        c["domain"]
+                            .as_str()
+                            .map(|d| format!("https://{}/", d.trim_start_matches('.')))
+                    });
+                    if !name.is_empty()
+                        && let Some(u_str) = url_str
+                        && let Ok(u) = Url::parse(&u_str)
+                    {
+                        net.cookies
+                            .store_response(&u, &[format!("{name}={value}; Path=/")]);
+                    }
+                }
+            }
+            Ok(json!({}))
+        }
+        "Network.clearBrowserCookies" => {
+            net.cookies = lb_net::cookies::CookieJar::new();
+            Ok(json!({}))
+        }
+
+        // ---- Emulation domain (mutates cloned Arc<Persona>) ----
+        "Emulation.setDeviceMetricsOverride" => {
+            let mut p = (*net.persona).clone();
+            if let Some(w) = cmd.params["width"].as_u64() {
+                p.screen.inner_width = w as u32;
+                p.screen.width = p.screen.width.max(w as u32);
+                p.screen.avail_width = p.screen.width;
+            }
+            if let Some(h) = cmd.params["height"].as_u64() {
+                p.screen.inner_height = h as u32;
+                p.screen.height = p.screen.height.max(h as u32);
+                p.screen.avail_height = p.screen.height;
+            }
+            if let Some(dpr) = cmd.params["deviceScaleFactor"].as_f64()
+                && dpr > 0.0
+            {
+                p.screen.device_pixel_ratio = dpr;
+            }
+            net.persona = Arc::new(p);
+            Ok(json!({}))
+        }
+        "Emulation.setUserAgentOverride" => {
+            let mut p = (*net.persona).clone();
+            if let Some(ua) = cmd.params["userAgent"].as_str()
+                && !ua.is_empty()
+            {
+                p.user_agent = ua.to_owned();
+            }
+            if let Some(lang) = cmd.params["acceptLanguage"].as_str()
+                && !lang.is_empty()
+            {
+                p.accept_language = lang.to_owned();
+            }
+            net.persona = Arc::new(p);
+            Ok(json!({}))
+        }
+        "Emulation.setTimezoneOverride" => {
+            if let Some(tz) = cmd.params["timezoneId"].as_str()
+                && !tz.is_empty()
+            {
+                let mut p = (*net.persona).clone();
+                p.locale.timezone = tz.to_owned();
+                net.persona = Arc::new(p);
+            }
+            Ok(json!({}))
+        }
+        "Emulation.setLocaleOverride" => {
+            if let Some(loc) = cmd.params["locale"].as_str()
+                && !loc.is_empty()
+            {
+                let mut p = (*net.persona).clone();
+                p.locale.language = loc.to_owned();
+                p.locale.languages = vec![loc.to_owned()];
+                net.persona = Arc::new(p);
+            }
+            Ok(json!({}))
+        }
+
+        // ---- DOM domain ----
         "DOM.getDocument" => {
+            let page = state.page_for_mut(sid_opt);
             let html_id = page.document.borrow().document_element().map_or(0, |n| n.0);
             Ok(json!({
                 "root": {
@@ -475,6 +1098,7 @@ async fn execute_cdp_command(
         }
         "DOM.getOuterHTML" => {
             let node_id = cmd.params["nodeId"].as_u64().unwrap_or(0) as u32;
+            let page = state.page_for_mut(sid_opt);
             let doc = page.document.borrow();
             let html = if node_id == 0 {
                 doc.to_html()
@@ -486,6 +1110,7 @@ async fn execute_cdp_command(
         "DOM.querySelector" => {
             let root = NodeId(cmd.params["nodeId"].as_u64().unwrap_or(0) as u32);
             let sel = cmd.params["selector"].as_str().unwrap_or("");
+            let page = state.page_for_mut(sid_opt);
             match page.document.borrow().query_selector(root, sel) {
                 Ok(found) => Ok(json!({ "nodeId": found.map_or(0, |n| n.0) })),
                 Err(e) => Err((-32000, e.to_string())),
@@ -494,6 +1119,7 @@ async fn execute_cdp_command(
         "DOM.querySelectorAll" => {
             let root = NodeId(cmd.params["nodeId"].as_u64().unwrap_or(0) as u32);
             let sel = cmd.params["selector"].as_str().unwrap_or("");
+            let page = state.page_for_mut(sid_opt);
             match page.document.borrow().query_selector_all(root, sel) {
                 Ok(nodes) => {
                     let ids: Vec<u32> = nodes.into_iter().map(|n| n.0).collect();
@@ -502,6 +1128,33 @@ async fn execute_cdp_command(
                 Err(e) => Err((-32000, e.to_string())),
             }
         }
+        "DOM.getBoxModel" => {
+            let node_id = NodeId(cmd.params["nodeId"].as_u64().unwrap_or(0) as u32);
+            let page = state.page_for_mut(sid_opt);
+            let r = page.box_of(&net.persona, node_id);
+            let quad = vec![
+                r.x,
+                r.y,
+                r.x + r.width,
+                r.y,
+                r.x + r.width,
+                r.y + r.height,
+                r.x,
+                r.y + r.height,
+            ];
+            Ok(json!({
+                "model": {
+                    "content": quad,
+                    "padding": quad,
+                    "border": quad,
+                    "margin": quad,
+                    "width": r.width.round() as i32,
+                    "height": r.height.round() as i32,
+                }
+            }))
+        }
+        "DOM.focus" => Ok(json!({})),
+
         other => Err((-32601, format!("method not implemented: {other}"))),
     };
 
@@ -548,21 +1201,49 @@ mod tests {
 
     use super::*;
 
+    async fn http_call(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..sep]);
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, raw[sep + 4..].to_vec())
+    }
+
     #[tokio::test]
-    async fn render_endpoint_executes_v8_over_loopback() {
-        // Tiny target HTML page with inline JS mutation.
+    async fn render_and_agent_session_rest_api_work_over_loopback() {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = target.local_addr().unwrap();
         tokio::spawn(async move {
-            let (mut sock, _) = target.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let body = r#"<!doctype html><html><body><h1 id="t">before</h1><script>document.getElementById('t').textContent='after-v8';</script></body></html>"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
+            loop {
+                let Ok((mut sock, _)) = target.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"<!doctype html><html><head><title>Portal</title></head><body><h1 id="t">before</h1><button id="b" onclick="document.getElementById('t').textContent='clicked'">Click Me</button><script>document.getElementById('t').textContent='after-v8';</script></body></html>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
         });
 
         let profile = ClientHelloProfile::load(concat!(
@@ -577,6 +1258,7 @@ mod tests {
             tcp_profile: None,
             default_proxy: None,
             danger_accept_invalid_certs: true,
+            block_private_net: false,
             max_concurrency: 4,
         })
         .await
@@ -586,25 +1268,208 @@ mod tests {
             let _ = srv.run().await;
         });
 
+        // 1. Fast stateless POST /render
         let payload = json!({
             "url": format!("http://127.0.0.1:{}/", target_addr.port()),
             "js": true,
             "eval": "document.getElementById('t').textContent"
         })
         .to_string();
-        let mut client = TcpStream::connect(srv_addr).await.unwrap();
-        let http_req = format!(
-            "POST /render HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            payload.len()
-        );
-        client.write_all(http_req.as_bytes()).await.unwrap();
-        let mut raw = Vec::new();
-        client.read_to_end(&mut raw).await.unwrap();
-        let text = String::from_utf8_lossy(&raw);
-        let (_, body) = text.split_once("\r\n\r\n").unwrap();
-        let parsed: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed["status"], 200);
+        let (code, body) = http_call(srv_addr, "POST", "/render", &payload).await;
+        assert_eq!(code, 200);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["eval_result"], "after-v8");
-        assert!(parsed["html"].as_str().unwrap().contains("after-v8"));
+
+        // 2. Stateful Agent REST API: POST /sessions -> goto -> act -> som_png -> DELETE
+        let (code, body) = http_call(srv_addr, "POST", "/sessions", "{}").await;
+        assert_eq!(code, 201);
+        let sid = serde_json::from_slice::<Value>(&body).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let goto_body =
+            json!({ "url": format!("http://127.0.0.1:{}/", target_addr.port()) }).to_string();
+        let (code, body) = http_call(
+            srv_addr,
+            "POST",
+            &format!("/sessions/{sid}/goto"),
+            &goto_body,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let step: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(step["title"], "Portal");
+        assert!(step["compact"].as_str().unwrap().contains("@e1 button"));
+
+        let act_body = json!({
+            "actions": [
+                { "type": "click", "ref": "@e1" },
+                { "type": "eval", "expression": "document.getElementById('t').textContent" }
+            ]
+        })
+        .to_string();
+        let (code, body) =
+            http_call(srv_addr, "POST", &format!("/sessions/{sid}/act"), &act_body).await;
+        assert_eq!(code, 200);
+        let act_res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(act_res["eval_result"], "clicked");
+
+        let (code, png) = http_call(
+            srv_addr,
+            "GET",
+            &format!("/sessions/{sid}/snapshot?mode=som_png&width=640&height=400"),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+        let (code, _) = http_call(srv_addr, "DELETE", &format!("/sessions/{sid}"), "").await;
+        assert_eq!(code, 200);
+    }
+
+    #[tokio::test]
+    async fn playwright_cdp_domains_work_over_websocket() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = target.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"<!doctype html><html><head><title>CDP App</title></head><body><button id="btn" style="width:120px;height:40px" onclick="window.__hit=true">Go</button></body></html>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let profile = ClientHelloProfile::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../profiles/tls/chrome_153_linux.json"
+        ))
+        .unwrap();
+        let srv = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            persona: Arc::new(Persona::default_chrome()),
+            tls_profile: Arc::new(profile),
+            tcp_profile: None,
+            default_proxy: None,
+            danger_accept_invalid_certs: true,
+            block_private_net: false,
+            max_concurrency: 4,
+        })
+        .await
+        .unwrap();
+        let srv_addr = srv.local_addr();
+        tokio::spawn(async move {
+            let _ = srv.run().await;
+        });
+
+        let mut sock = TcpStream::connect(srv_addr).await.unwrap();
+        let hs = "GET /devtools/browser/samurai HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        sock.write_all(hs.as_bytes()).await.unwrap();
+        let mut hbuf = Vec::new();
+        let mut b = [0u8; 1];
+        while !hbuf.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            hbuf.push(b[0]);
+        }
+
+        async fn send_cdp(sock: &mut TcpStream, msg: &Value) -> Value {
+            let data = msg.to_string().into_bytes();
+            let mask = [0x11u8, 0x22, 0x33, 0x44];
+            let mut frame = vec![0x81];
+            if data.len() < 126 {
+                frame.push(0x80 | data.len() as u8);
+            } else {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            for (i, byte) in data.iter().enumerate() {
+                frame.push(byte ^ mask[i % 4]);
+            }
+            sock.write_all(&frame).await.unwrap();
+            let want_id = msg["id"].as_u64().unwrap();
+            loop {
+                let mut head = [0u8; 2];
+                sock.read_exact(&mut head).await.unwrap();
+                let mut len = u64::from(head[1] & 0x7f);
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    sock.read_exact(&mut ext).await.unwrap();
+                    len = u64::from(u16::from_be_bytes(ext));
+                } else if len == 127 {
+                    let mut ext = [0u8; 8];
+                    sock.read_exact(&mut ext).await.unwrap();
+                    len = u64::from_be_bytes(ext);
+                }
+                let mut payload = vec![0u8; len as usize];
+                sock.read_exact(&mut payload).await.unwrap();
+                let v: Value = serde_json::from_slice(&payload).unwrap();
+                if v["id"].as_u64() == Some(want_id) {
+                    return v;
+                }
+            }
+        }
+
+        let created = send_cdp(
+            &mut sock,
+            &json!({"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}),
+        )
+        .await;
+        let tid = created["result"]["targetId"].as_str().unwrap().to_owned();
+        let attached = send_cdp(
+            &mut sock,
+            &json!({"id":2,"method":"Target.attachToTarget","params":{"targetId":tid}}),
+        )
+        .await;
+        let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+        let _ = send_cdp(
+            &mut sock,
+            &json!({"id":3,"sessionId":sid,"method":"Page.navigate","params":{"url":format!("http://127.0.0.1:{}/", target_addr.port())}}),
+        )
+        .await;
+
+        let ax = send_cdp(
+            &mut sock,
+            &json!({"id":4,"sessionId":sid,"method":"Accessibility.getFullAXTree","params":{}}),
+        )
+        .await;
+        assert!(ax["result"]["nodes"].as_array().unwrap().len() >= 2);
+
+        let shot = send_cdp(
+            &mut sock,
+            &json!({"id":5,"sessionId":sid,"method":"Page.captureScreenshot","params":{"setOfMarks":true}}),
+        )
+        .await;
+        assert!(
+            shot["result"]["data"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBOR")
+        );
+
+        let _ = send_cdp(
+            &mut sock,
+            &json!({"id":6,"sessionId":sid,"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":20,"y":15}}),
+        )
+        .await;
+
+        let ev = send_cdp(
+            &mut sock,
+            &json!({"id":7,"sessionId":sid,"method":"Runtime.callFunctionOn","params":{"functionDeclaration":"function(x){ return Boolean(window.__hit) && x === 42; }","arguments":[{"value":42}]}}),
+        )
+        .await;
+        assert_eq!(ev["result"]["result"]["value"], true);
     }
 }
