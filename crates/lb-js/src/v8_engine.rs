@@ -514,12 +514,19 @@ impl Realm for V8Realm {
     }
 
     fn perform_microtask_checkpoint(&mut self) {
-        let isolate = self.isolate.as_mut().expect("isolate alive");
-        let context = self.context.as_ref().expect("context alive");
-        v8::scope!(let handle_scope, isolate);
-        let ctx = v8::Local::new(handle_scope, context);
-        let scope = &mut v8::ContextScope::new(handle_scope, ctx);
-        scope.perform_microtask_checkpoint();
+        let _wd = WatchdogGuard::arm(self.iso_mut(), Duration::from_millis(500));
+        {
+            let isolate = self.isolate.as_mut().expect("isolate alive");
+            let context = self.context.as_ref().expect("context alive");
+            v8::scope!(let handle_scope, isolate);
+            let ctx = v8::Local::new(handle_scope, context);
+            let scope = &mut v8::ContextScope::new(handle_scope, ctx);
+            scope.perform_microtask_checkpoint();
+        }
+        drop(_wd);
+        if self.iso_mut().is_execution_terminating() {
+            self.iso_mut().cancel_terminate_execution();
+        }
     }
 
     fn bootstrap_host(

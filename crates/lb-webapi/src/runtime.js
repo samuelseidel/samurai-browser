@@ -2458,6 +2458,36 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
   navigator.mediaDevices = Object.assign(new EventTarget(), {
     enumerateDevices: () => Promise.resolve([]),
   });
+  navigator.javaEnabled = () => false;
+
+  class MessagePort extends EventTarget {
+    constructor() {
+      super();
+      this._peer = null;
+      this.onmessage = null;
+    }
+    postMessage(data) {
+      const peer = this._peer;
+      if (!peer) return;
+      setTimeout(() => {
+        const ev = new Event("message");
+        ev.data = data;
+        if (typeof peer.onmessage === "function") peer.onmessage(ev);
+        peer.dispatchEvent(ev);
+      }, 0);
+    }
+    start() {}
+    close() { this._peer = null; }
+  }
+
+  class MessageChannel {
+    constructor() {
+      this.port1 = new MessagePort();
+      this.port2 = new MessagePort();
+      this.port1._peer = this.port2;
+      this.port2._peer = this.port1;
+    }
+  }
 
   // ---- Per-realm Intl & Date timezone from Arc<Persona> (never global TZ) ----
   const personaTz = loc.timezone || "UTC";
@@ -2829,32 +2859,36 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
   class IntersectionObserver {
     constructor(cb, opts) {
       this._cb = cb;
+      this._observed = new WeakSet();
+      this._disconnected = false;
       this.root = (opts && opts.root) || null;
       this.rootMargin = (opts && opts.rootMargin) || "0px";
       this.thresholds = Array.isArray(opts && opts.threshold) ? opts.threshold : [0];
     }
     observe(target) {
-      if (typeof this._cb === "function" && target) {
-        queueMicrotask(() => {
-          try {
-            const rect = typeof target.getBoundingClientRect === "function"
-              ? target.getBoundingClientRect()
-              : { x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, bottom: 100, right: 100 };
-            this._cb([{
-              target,
-              isIntersecting: true,
-              intersectionRatio: 1,
-              boundingClientRect: rect,
-              intersectionRect: rect,
-              rootBounds: { x: 0, y: 0, width: innerWidthVal, height: innerHeightVal, top: 0, left: 0, bottom: innerHeightVal, right: innerWidthVal },
-              time: performance.now(),
-            }], this);
-          } catch (_) {}
-        });
-      }
+      if (this._disconnected || typeof this._cb !== "function" || !target || typeof target !== "object") return;
+      if (this._observed.has(target)) return;
+      this._observed.add(target);
+      setTimeout(() => {
+        if (this._disconnected) return;
+        try {
+          const rect = typeof target.getBoundingClientRect === "function"
+            ? target.getBoundingClientRect()
+            : { x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, bottom: 100, right: 100 };
+          this._cb([{
+            target,
+            isIntersecting: true,
+            intersectionRatio: 1,
+            boundingClientRect: rect,
+            intersectionRect: rect,
+            rootBounds: { x: 0, y: 0, width: innerWidthVal, height: innerHeightVal, top: 0, left: 0, bottom: innerHeightVal, right: innerWidthVal },
+            time: performance.now(),
+          }], this);
+        } catch (_) {}
+      }, 16);
     }
     unobserve() {}
-    disconnect() {}
+    disconnect() { this._disconnected = true; }
     takeRecords() { return []; }
   }
   class PerformanceObserver {
@@ -3109,6 +3143,8 @@ globalThis.__samurai_bootstrap = function __samurai_bootstrap(hostCall, configJs
     WritableStream,
     TransformStream,
     FileReader,
+    MessagePort,
+    MessageChannel,
     CustomElementRegistry,
     customElements,
     visualViewport,
