@@ -210,6 +210,7 @@ struct SamuraiMetrics {
     render_ok: AtomicU64,
     render_blocked: AtomicU64,
     clearance_hits: AtomicU64,
+    persona_rotations: AtomicU64,
     blocks_by_type: std::sync::Mutex<HashMap<String, u64>>,
 }
 
@@ -224,6 +225,7 @@ impl SamuraiMetrics {
             render_ok: AtomicU64::new(0),
             render_blocked: AtomicU64::new(0),
             clearance_hits: AtomicU64::new(0),
+            persona_rotations: AtomicU64::new(0),
             blocks_by_type: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -246,6 +248,7 @@ impl SamuraiMetrics {
         out.push_str(&format!("samurai_render_blocked_total {}\n", self.render_blocked.load(Ordering::Relaxed)));
         out.push_str(&format!("samurai_clearance_cache_hits_total {}\n", self.clearance_hits.load(Ordering::Relaxed)));
         out.push_str(&format!("samurai_clearance_cache_entries {}\n", cache_entries));
+        out.push_str(&format!("samurai_persona_rotations_total {}\n", self.persona_rotations.load(Ordering::Relaxed)));
         if let Ok(m) = self.blocks_by_type.lock() {
             for (k, v) in m.iter() {
                 let esc = k.replace('"', "_");
@@ -262,10 +265,14 @@ struct ServerState {
     clearance: std::sync::Mutex<HashMap<(String, String), (String, Instant)>>,
     /// Named proxy pool from SAMURAI_PROXY_POOL="tor=socks5h://...,res=http://..."
     proxy_pool: HashMap<String, String>,
+    /// Loaded coherent personas for automatic rotation on blocks.
+    personas: Vec<Arc<Persona>>,
+    /// Per-host active persona index.
+    host_persona_idx: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl ServerState {
-    fn new() -> Self {
+    fn new(default_persona: Arc<Persona>) -> Self {
         let mut proxy_pool = HashMap::new();
         if let Ok(raw) = std::env::var("SAMURAI_PROXY_POOL") {
             for entry in raw.split(',') {
@@ -278,10 +285,29 @@ impl ServerState {
                 }
             }
         }
+        let mut personas = vec![Arc::clone(&default_persona)];
+        if let Ok(dir) = std::env::var("SAMURAI_PERSONA_DIR") {
+            if let Ok(entries) = std::fs::read_dir(dir.trim()) {
+                let mut paths: Vec<_> = entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                    .collect();
+                paths.sort();
+                for path in paths {
+                    if let Ok(p) = Persona::load(&path) {
+                        if p.family == default_persona.family && p.user_agent != default_persona.user_agent {
+                            personas.push(Arc::new(p));
+                        }
+                    }
+                }
+            }
+        }
         Self {
             metrics: SamuraiMetrics::new(),
             clearance: std::sync::Mutex::new(HashMap::new()),
             proxy_pool,
+            personas,
+            host_persona_idx: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -321,6 +347,33 @@ impl ServerState {
         }
     }
 
+    fn cfg_for_host(&self, base: &Arc<ServerConfig>, host: &str) -> Arc<ServerConfig> {
+        if self.personas.len() <= 1 || host.is_empty() {
+            return Arc::clone(base);
+        }
+        let idx = self
+            .host_persona_idx
+            .lock()
+            .ok()
+            .and_then(|g| g.get(host).copied())
+            .unwrap_or(0)
+            % self.personas.len();
+        let mut cloned = (**base).clone();
+        cloned.persona = Arc::clone(&self.personas[idx]);
+        Arc::new(cloned)
+    }
+
+    fn rotate_persona(&self, host: &str) {
+        if self.personas.len() <= 1 || host.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.host_persona_idx.lock() {
+            let entry = g.entry(host.to_owned()).or_insert(0);
+            *entry = (*entry + 1) % self.personas.len();
+            self.metrics.persona_rotations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn cache_len(&self) -> usize {
         self.clearance.lock().map(|g| g.len()).unwrap_or(0)
     }
@@ -353,6 +406,7 @@ impl Server {
             allowed_domains: Vec::new(),
             denied_domains: Vec::new(),
         }));
+        let default_persona = Arc::clone(&cfg.persona);
         Ok(Self {
             listener,
             addr,
@@ -360,7 +414,7 @@ impl Server {
             sessions,
             requests: Arc::new(AtomicU64::new(0)),
             concurrency: Arc::new(Semaphore::new(max_c)),
-            state: Arc::new(ServerState::new()),
+            state: Arc::new(ServerState::new(default_persona)),
         })
     }
 
@@ -505,7 +559,8 @@ async fn handle_conn(
             let esc_locale = fetch_req.locale.clone();
             let esc_insecure = fetch_req.insecure;
 
-            match run_raw_fetch(Arc::clone(&cfg), fetch_req).await {
+            let host_cfg = state.cfg_for_host(&cfg, &host);
+            match run_raw_fetch(Arc::clone(&host_cfg), fetch_req).await {
                 Ok(mut resp) => {
                     let is_blocked = resp.block_detected || matches!(resp.status, 403 | 429 | 503);
                     if is_blocked && can_escalate {
@@ -531,7 +586,7 @@ async fn handle_conn(
                             navigation_url: None,
                             in_page_requests: Vec::new(),
                         };
-                        if let Ok(rresp) = run_render_on_worker(cfg, rreq).await {
+                        if let Ok(rresp) = run_render_on_worker(host_cfg, rreq).await {
                             if (200..300).contains(&rresp.status) && !rresp.block_detected {
                                 if let Some(ref c) = rresp.cookies {
                                     state.put_clearance(&host, &proxy_key, c);
@@ -558,6 +613,7 @@ async fn handle_conn(
                     } else {
                         state.metrics.fetch_blocked.fetch_add(1, Ordering::Relaxed);
                         state.metrics.record_block(resp.block_type.as_deref());
+                        state.rotate_persona(&host);
                     }
 
                     let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
