@@ -67,6 +67,9 @@ pub struct FetchRequest {
     pub timeout_ms: u64,
     #[serde(default)]
     pub insecure: Option<bool>,
+    /// Auto-escalate blocked/403 GET fetches to V8 `/render` once and cache earned cookies.
+    #[serde(default = "default_true")]
+    pub auto_escalate: bool,
 }
 
 /// Response body for `POST /fetch`.
@@ -195,6 +198,134 @@ pub struct RenderResponse {
     pub elapsed_ms: u64,
 }
 
+
+const CLEARANCE_TTL: Duration = Duration::from_secs(20 * 60);
+
+struct SamuraiMetrics {
+    fetch_requests: AtomicU64,
+    fetch_ok: AtomicU64,
+    fetch_blocked: AtomicU64,
+    fetch_escalated: AtomicU64,
+    render_requests: AtomicU64,
+    render_ok: AtomicU64,
+    render_blocked: AtomicU64,
+    clearance_hits: AtomicU64,
+    blocks_by_type: std::sync::Mutex<HashMap<String, u64>>,
+}
+
+impl SamuraiMetrics {
+    fn new() -> Self {
+        Self {
+            fetch_requests: AtomicU64::new(0),
+            fetch_ok: AtomicU64::new(0),
+            fetch_blocked: AtomicU64::new(0),
+            fetch_escalated: AtomicU64::new(0),
+            render_requests: AtomicU64::new(0),
+            render_ok: AtomicU64::new(0),
+            render_blocked: AtomicU64::new(0),
+            clearance_hits: AtomicU64::new(0),
+            blocks_by_type: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn record_block(&self, block_type: Option<&str>) {
+        let key = block_type.unwrap_or("http_block").to_owned();
+        if let Ok(mut m) = self.blocks_by_type.lock() {
+            *m.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    fn render_prometheus(&self, cache_entries: usize) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str(&format!("samurai_fetch_requests_total {}\n", self.fetch_requests.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_fetch_ok_total {}\n", self.fetch_ok.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_fetch_blocked_total {}\n", self.fetch_blocked.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_fetch_escalated_total {}\n", self.fetch_escalated.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_render_requests_total {}\n", self.render_requests.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_render_ok_total {}\n", self.render_ok.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_render_blocked_total {}\n", self.render_blocked.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_clearance_cache_hits_total {}\n", self.clearance_hits.load(Ordering::Relaxed)));
+        out.push_str(&format!("samurai_clearance_cache_entries {}\n", cache_entries));
+        if let Ok(m) = self.blocks_by_type.lock() {
+            for (k, v) in m.iter() {
+                let esc = k.replace('"', "_");
+                out.push_str(&format!("samurai_blocks_by_type{{type=\"{esc}\"}} {v}\n"));
+            }
+        }
+        out
+    }
+}
+
+struct ServerState {
+    metrics: SamuraiMetrics,
+    /// (host, proxy_key) -> (cookie_header, stored_at)
+    clearance: std::sync::Mutex<HashMap<(String, String), (String, Instant)>>,
+    /// Named proxy pool from SAMURAI_PROXY_POOL="tor=socks5h://...,res=http://..."
+    proxy_pool: HashMap<String, String>,
+}
+
+impl ServerState {
+    fn new() -> Self {
+        let mut proxy_pool = HashMap::new();
+        if let Ok(raw) = std::env::var("SAMURAI_PROXY_POOL") {
+            for entry in raw.split(',') {
+                if let Some((k, v)) = entry.trim().split_once('=') {
+                    let k = k.trim().to_ascii_lowercase();
+                    let v = v.trim().to_owned();
+                    if !k.is_empty() && !v.is_empty() {
+                        proxy_pool.insert(k, v);
+                    }
+                }
+            }
+        }
+        Self {
+            metrics: SamuraiMetrics::new(),
+            clearance: std::sync::Mutex::new(HashMap::new()),
+            proxy_pool,
+        }
+    }
+
+    fn resolve_proxy(&self, raw: Option<&str>) -> Option<String> {
+        let p = raw?.trim();
+        if p.is_empty() {
+            return None;
+        }
+        if let Some(mapped) = self.proxy_pool.get(&p.to_ascii_lowercase()) {
+            return Some(mapped.clone());
+        }
+        Some(p.to_owned())
+    }
+
+    fn get_clearance(&self, host: &str, proxy_key: &str) -> Option<String> {
+        let mut guard = self.clearance.lock().ok()?;
+        let key = (host.to_owned(), proxy_key.to_owned());
+        if let Some((cookies, ts)) = guard.get(&key) {
+            if ts.elapsed() < CLEARANCE_TTL {
+                self.metrics.clearance_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(cookies.clone());
+            }
+            guard.remove(&key);
+        }
+        None
+    }
+
+    fn put_clearance(&self, host: &str, proxy_key: &str, cookies: &str) {
+        if cookies.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.clearance.lock() {
+            if guard.len() > 10_000 {
+                guard.retain(|_, (_, ts)| ts.elapsed() < CLEARANCE_TTL);
+            }
+            guard.insert((host.to_owned(), proxy_key.to_owned()), (cookies.to_owned(), Instant::now()));
+        }
+    }
+
+    fn cache_len(&self) -> usize {
+        self.clearance.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
 /// Running CDP + Agent REST + HTTP render server.
 pub struct Server {
     listener: TcpListener,
@@ -203,6 +334,7 @@ pub struct Server {
     sessions: Arc<SessionManager>,
     requests: Arc<AtomicU64>,
     concurrency: Arc<Semaphore>,
+    state: Arc<ServerState>,
 }
 
 impl Server {
@@ -228,6 +360,7 @@ impl Server {
             sessions,
             requests: Arc::new(AtomicU64::new(0)),
             concurrency: Arc::new(Semaphore::new(max_c)),
+            state: Arc::new(ServerState::new()),
         })
     }
 
@@ -244,9 +377,10 @@ impl Server {
             let addr = self.addr;
             let requests = Arc::clone(&self.requests);
             let concurrency = Arc::clone(&self.concurrency);
+            let state = Arc::clone(&self.state);
             tokio::spawn(async move {
                 if let Err(e) =
-                    handle_conn(stream, addr, cfg, sessions, requests, concurrency).await
+                    handle_conn(stream, addr, cfg, sessions, requests, concurrency, state).await
                 {
                     tracing::debug!(error = %e, "connection closed");
                 }
@@ -262,6 +396,7 @@ async fn handle_conn(
     sessions: Arc<SessionManager>,
     requests: Arc<AtomicU64>,
     concurrency: Arc<Semaphore>,
+    state: Arc<ServerState>,
 ) -> std::io::Result<()> {
     let Some(req) = ws::read_http_request(&mut stream).await? else {
         return Ok(());
@@ -301,6 +436,17 @@ async fn handle_conn(
             .to_string();
             ws::write_http_json(&mut stream, 200, "OK", &body).await
         }
+        ("GET", "/metrics") => {
+            let text = state.metrics.render_prometheus(state.cache_len());
+            ws::write_http_bytes(
+                &mut stream,
+                200,
+                "OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                text.as_bytes(),
+            )
+            .await
+        }
         ("GET", "/json/version") => {
             let ws_url = format!("ws://{addr}/devtools/browser/samurai");
             let body = json!({
@@ -326,7 +472,7 @@ async fn handle_conn(
             ws::write_http_json(&mut stream, 200, "OK", &body).await
         }
         ("POST", "/fetch") => {
-            let fetch_req: FetchRequest = match serde_json::from_slice(&req.body) {
+            let mut fetch_req: FetchRequest = match serde_json::from_slice(&req.body) {
                 Ok(r) => r,
                 Err(e) => {
                     let body = json!({ "error": format!("invalid JSON: {e}") }).to_string();
@@ -334,23 +480,99 @@ async fn handle_conn(
                 }
             };
             requests.fetch_add(1, Ordering::Relaxed);
+            state.metrics.fetch_requests.fetch_add(1, Ordering::Relaxed);
             let _permit = concurrency
                 .acquire_owned()
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            match run_raw_fetch(cfg, fetch_req).await {
-                Ok(resp) => {
+
+            fetch_req.proxy = state.resolve_proxy(fetch_req.proxy.as_deref());
+            let host = Url::parse(&fetch_req.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            let proxy_key = fetch_req.proxy.clone().unwrap_or_else(|| "direct".into());
+            if fetch_req.cookies.is_none() && !host.is_empty() {
+                fetch_req.cookies = state.get_clearance(&host, &proxy_key);
+            }
+
+            let can_escalate = fetch_req.auto_escalate
+                && lb_js::HAS_JS_ENGINE
+                && fetch_req.method.eq_ignore_ascii_case("GET");
+            let esc_url = fetch_req.url.clone();
+            let esc_headers = fetch_req.headers.clone();
+            let esc_proxy = fetch_req.proxy.clone();
+            let esc_locale = fetch_req.locale.clone();
+            let esc_insecure = fetch_req.insecure;
+
+            match run_raw_fetch(Arc::clone(&cfg), fetch_req).await {
+                Ok(mut resp) => {
+                    let is_blocked = resp.block_detected || matches!(resp.status, 403 | 429 | 503);
+                    if is_blocked && can_escalate {
+                        state.metrics.fetch_escalated.fetch_add(1, Ordering::Relaxed);
+                        let rreq = RenderRequest {
+                            url: esc_url,
+                            method: "GET".into(),
+                            body: None,
+                            content_type: None,
+                            headers: esc_headers,
+                            cookies: None,
+                            locale: esc_locale,
+                            js: true,
+                            proxy: esc_proxy,
+                            wait_ms: 2500,
+                            timeout_ms: 15_000,
+                            eval: None,
+                            insecure: esc_insecure,
+                            block_trackers: true,
+                            skip_js_on_block_page: false,
+                            wait_for_selector: None,
+                            capture_responses: Vec::new(),
+                            navigation_url: None,
+                            in_page_requests: Vec::new(),
+                        };
+                        if let Ok(rresp) = run_render_on_worker(cfg, rreq).await {
+                            if (200..300).contains(&rresp.status) && !rresp.block_detected {
+                                if let Some(ref c) = rresp.cookies {
+                                    state.put_clearance(&host, &proxy_key, c);
+                                }
+                                resp = FetchResponse {
+                                    status: rresp.status,
+                                    final_url: rresp.final_url,
+                                    headers: rresp.headers,
+                                    cookies: rresp.cookies,
+                                    body: rresp.html,
+                                    block_detected: false,
+                                    block_type: None,
+                                    elapsed_ms: resp.elapsed_ms + rresp.elapsed_ms,
+                                };
+                            }
+                        }
+                    }
+
+                    if (200..300).contains(&resp.status) && !resp.block_detected {
+                        state.metrics.fetch_ok.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref c) = resp.cookies {
+                            state.put_clearance(&host, &proxy_key, c);
+                        }
+                    } else {
+                        state.metrics.fetch_blocked.fetch_add(1, Ordering::Relaxed);
+                        state.metrics.record_block(resp.block_type.as_deref());
+                    }
+
                     let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
                     ws::write_http_json(&mut stream, 200, "OK", &body).await
                 }
                 Err(err) => {
+                    state.metrics.fetch_blocked.fetch_add(1, Ordering::Relaxed);
+                    state.metrics.record_block(Some("transport_error"));
                     let body = json!({ "error": err }).to_string();
                     ws::write_http_json(&mut stream, 502, "Bad Gateway", &body).await
                 }
             }
         }
         ("POST", "/render") => {
-            let render_req: RenderRequest = match serde_json::from_slice(&req.body) {
+            let mut render_req: RenderRequest = match serde_json::from_slice(&req.body) {
                 Ok(r) => r,
                 Err(e) => {
                     let body = json!({ "error": format!("invalid JSON: {e}") }).to_string();
@@ -358,16 +580,39 @@ async fn handle_conn(
                 }
             };
             requests.fetch_add(1, Ordering::Relaxed);
+            state.metrics.render_requests.fetch_add(1, Ordering::Relaxed);
             let _permit = concurrency
                 .acquire_owned()
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+            render_req.proxy = state.resolve_proxy(render_req.proxy.as_deref());
+            let host = Url::parse(&render_req.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            let proxy_key = render_req.proxy.clone().unwrap_or_else(|| "direct".into());
+            if render_req.cookies.is_none() && !host.is_empty() {
+                render_req.cookies = state.get_clearance(&host, &proxy_key);
+            }
+
             match run_render_on_worker(cfg, render_req).await {
                 Ok(resp) => {
+                    if (200..300).contains(&resp.status) && !resp.block_detected {
+                        state.metrics.render_ok.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref c) = resp.cookies {
+                            state.put_clearance(&host, &proxy_key, c);
+                        }
+                    } else {
+                        state.metrics.render_blocked.fetch_add(1, Ordering::Relaxed);
+                        state.metrics.record_block(resp.block_type.as_deref());
+                    }
                     let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
                     ws::write_http_json(&mut stream, 200, "OK", &body).await
                 }
                 Err(err) => {
+                    state.metrics.render_blocked.fetch_add(1, Ordering::Relaxed);
+                    state.metrics.record_block(Some("render_error"));
                     let body = json!({ "error": err }).to_string();
                     ws::write_http_json(&mut stream, 502, "Bad Gateway", &body).await
                 }
